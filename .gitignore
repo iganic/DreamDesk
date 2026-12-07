@@ -5,3 +5,5 @@ installer/
 __pycache__/
 *.spec
 *.pyc
+dreamdesk.log
+last_voice.wav

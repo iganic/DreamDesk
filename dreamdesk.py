@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
                                QTextEdit, QVBoxLayout, QWidget)
 
 APP_NAME = "DreamDesk"
-APP_VERSION = "0.7"
+APP_VERSION = "0.8"
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
 GALLERY_DIR = DATA_DIR / "gallery"
@@ -78,6 +78,8 @@ DEFAULT_CONFIG = {
     "elevenlabs_key": "",
     "stt_mode": "local",
     "whisper_size": "small",
+    "mic_name": "",
+    "speech_lang": "",
     "runware_model": "runware:101@1",
     "config_version": 2,
     "my_models": [],
@@ -523,25 +525,83 @@ QToolTip { background: #2a2540; color: #e8e6f0; border: 1px solid #4a4370;
 """
 
 
+# ---------------------------------------------------------------- журнал
+LOG_DIR = DATA_DIR if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+LOG_FILE = LOG_DIR / "dreamdesk.log"
+LAST_VOICE = LOG_DIR / "last_voice.wav"
+
+
+def log(msg):
+    try:
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > 1_000_000:
+            LOG_FILE.unlink()
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S}  {msg}\n")
+    except Exception:
+        pass
+
+
 # ---------------------------------------------------------------- голос
 ELEVEN_STT_URL = "https://api.elevenlabs.io/v1/speech-to-text"
 MAX_RECORD_SECONDS = 120
 
 
+SPEECH_LANGS = {"": "Определять автоматически", "ru": "Русский", "uk": "Українська", "en": "English"}
+
+
+def list_microphones():
+    """Список микрофонов: [(название, номер устройства)]."""
+    import sounddevice as sd
+    result, seen = [], set()
+    default_api = sd.default.hostapi if hasattr(sd.default, "hostapi") else None
+    for idx, dev in enumerate(sd.query_devices()):
+        if dev.get("max_input_channels", 0) < 1:
+            continue
+        if default_api is not None and dev.get("hostapi") != default_api:
+            continue
+        name = dev["name"].strip()
+        if name not in seen:
+            seen.add(name)
+            result.append((name, idx))
+    return result
+
+
 class Recorder:
-    """Запись с микрофона (16 кГц, моно)."""
-    RATE = 16000
+    """Запись с микрофона (моно)."""
 
     def __init__(self):
         self.frames = []
         self.stream = None
+        self.rate = 16000
+        self.level = 0.0       # текущая громкость 0..1
+        self.peak = 0.0        # максимальная громкость за запись
+        self.device_name = ""
 
-    def start(self):
+    def start(self, mic_name=""):
         import sounddevice as sd
+        import numpy as np
+        device = None
+        if mic_name:
+            for name, idx in list_microphones():
+                if name == mic_name:
+                    device = idx
+                    break
+        info = sd.query_devices(device, "input")
+        self.device_name = info["name"]
+        self.rate = int(info.get("default_samplerate") or 16000)
         self.frames = []
-        self.stream = sd.InputStream(samplerate=self.RATE, channels=1, dtype="int16",
-                                     callback=lambda data, n, t, st: self.frames.append(data.copy()))
+        self.level = self.peak = 0.0
+
+        def callback(data, n, t, status):
+            self.frames.append(data.copy())
+            lvl = float(np.abs(data).max()) / 32768.0
+            self.level = lvl
+            self.peak = max(self.peak, lvl)
+
+        self.stream = sd.InputStream(device=device, samplerate=self.rate, channels=1,
+                                     dtype="int16", callback=callback)
         self.stream.start()
+        log(f"Запись: микрофон «{self.device_name}», {self.rate} Гц")
 
     def stop(self):
         """Останавливает запись и возвращает WAV-файл в байтах."""
@@ -559,7 +619,7 @@ class Recorder:
         with wave.open(buf, "wb") as w:
             w.setnchannels(1)
             w.setsampwidth(2)
-            w.setframerate(self.RATE)
+            w.setframerate(self.rate)
             w.writeframes(audio.tobytes())
         return buf.getvalue()
 
@@ -608,7 +668,7 @@ def models_dir_mb():
     return total / 1024 / 1024
 
 
-def transcribe_local(wav_bytes, size, progress=None):
+def transcribe_local(wav_bytes, size, progress=None, language=None):
     """Распознавание речи прямо на компьютере (Whisper), без интернета."""
     try:
         from faster_whisper import WhisperModel
@@ -627,9 +687,17 @@ def transcribe_local(wav_bytes, size, progress=None):
     if progress:
         progress("Распознаю речь на компьютере…")
     import io
-    segments, _info = _whisper_cache[size].transcribe(io.BytesIO(wav_bytes), beam_size=1,
-                                                      vad_filter=True)
-    return " ".join(seg.text.strip() for seg in segments).strip()
+    model = _whisper_cache[size]
+    segments, info = model.transcribe(io.BytesIO(wav_bytes), beam_size=1, vad_filter=True,
+                                      language=language or None)
+    text = " ".join(seg.text.strip() for seg in segments).strip()
+    log(f"Whisper: язык {getattr(info, 'language', '?')}, текст: {text!r}")
+    if not text:  # фильтр тишины мог отрезать тихую речь — пробуем без него
+        segments, info = model.transcribe(io.BytesIO(wav_bytes), beam_size=1, vad_filter=False,
+                                          language=language or None)
+        text = " ".join(seg.text.strip() for seg in segments).strip()
+        log(f"Whisper без фильтра тишины: {text!r}")
+    return text
 
 
 class TranscribeWorker(QThread):
@@ -648,9 +716,10 @@ class TranscribeWorker(QThread):
                 text = transcribe(self.wav, self.cfg.get("elevenlabs_key", ""))
             else:
                 text = transcribe_local(self.wav, self.cfg.get("whisper_size", "small"),
-                                        self.progress.emit)
+                                        self.progress.emit, self.cfg.get("speech_lang") or None)
             self.done.emit(text)
         except Exception as e:
+            log(f"Ошибка распознавания: {e}")
             self.failed.emit(str(e))
 
 
@@ -920,8 +989,9 @@ class MainWindow(QMainWindow):
             self.tabs.setCurrentIndex(3)
             return
         try:
-            self.recorder.start()
+            self.recorder.start(self.cfg.get("mic_name", ""))
         except Exception as e:
+            log(f"Микрофон не включился: {e}")
             QMessageBox.warning(self, APP_NAME, f"Не получилось включить микрофон.\n\n{e}")
             return
         self.recording = True
@@ -930,11 +1000,19 @@ class MainWindow(QMainWindow):
         self.mic_btn.setToolTip("Закончить запись")
         self.mic_btn.setStyleSheet("QPushButton { font-size: 30px; background:#c62f4a; border-color:#ff5c7a; }")
         self.status_label.setText("🔴 Говорите… Нажмите ⏹, когда закончите.")
-        self.record_timer.start(1000)
+        self.record_ticks = 0
+        self.record_timer.start(200)
 
     def record_tick(self):
-        self.record_seconds += 1
-        self.status_label.setText(f"🔴 Говорите… {self.record_seconds} сек. Нажмите ⏹, когда закончите.")
+        self.record_ticks += 1
+        self.record_seconds = self.record_ticks // 5
+        bars = min(10, int(self.recorder.level * 25 + 0.5))
+        meter = "▮" * bars + "▯" * (10 - bars)
+        text = f"🔴 Запись {self.record_seconds} сек   {meter}   — говорите, потом нажмите ⏹"
+        if self.record_seconds >= 3 and self.recorder.peak < 0.01:
+            text = ("⚠ Микрофон не слышит звук! Проверьте, тот ли микрофон выбран "
+                    "в Настройках, и не выключен ли он в Windows.")
+        self.status_label.setText(text)
         if self.record_seconds >= MAX_RECORD_SECONDS:
             self.finish_recording()
 
@@ -942,6 +1020,18 @@ class MainWindow(QMainWindow):
         self.record_timer.stop()
         self.recording = False
         wav = self.recorder.stop()
+        seconds = self.record_ticks / 5
+        log(f"Запись остановлена: {seconds:.1f} сек, пик громкости {self.recorder.peak:.3f}, {len(wav)} байт")
+        try:
+            LAST_VOICE.write_bytes(wav)
+        except Exception:
+            pass
+        self.last_peak = self.recorder.peak
+        if self.recorder.peak < 0.01 and len(wav) >= 16000:
+            self.reset_mic()
+            self.status_label.setText("⚠ В записи тишина — микрофон не слышит. Выберите другой "
+                                      "микрофон в Настройках и нажмите «🎙 Проверить».")
+            return
         self.mic_btn.setText("✖")
         self.mic_btn.setToolTip("Отменить распознавание")
         self.mic_btn.setStyleSheet("QPushButton { font-size: 30px; }")
@@ -995,7 +1085,12 @@ class MainWindow(QMainWindow):
         self.stt_timer.stop()
         self.reset_mic()
         if not text:
-            self.status_label.setText("Не удалось разобрать слова — попробуйте ещё раз.")
+            if getattr(self, "last_peak", 1) < 0.01:
+                self.status_label.setText("⚠ В записи тишина — микрофон не слышит. "
+                                          "Выберите другой микрофон в Настройках.")
+            else:
+                self.status_label.setText("Звук записался, но слова не разобрались. Говорите чуть громче "
+                                          "и ближе к микрофону, или выберите язык в Настройках.")
             return
         current = self.prompt_edit.toPlainText().rstrip()
         self.prompt_edit.setPlainText(f"{current} {text}".strip())
@@ -1559,6 +1654,23 @@ class MainWindow(QMainWindow):
             lambda _: self.whisper_combo.setEnabled(self.stt_combo.currentData() == "local"))
         self.whisper_combo.setEnabled(self.stt_combo.currentData() == "local")
 
+        mic_row = QHBoxLayout()
+        self.mic_combo = QComboBox()
+        mic_row.addWidget(self.mic_combo, 1)
+        test_mic = QPushButton("🎙 Проверить")
+        test_mic.clicked.connect(self.test_microphone)
+        mic_row.addWidget(test_mic)
+        form.addRow("Микрофон:", mic_row)
+        self.mic_test_label = QLabel("")
+        self.mic_test_label.setObjectName("hint")
+        form.addRow("", self.mic_test_label)
+        self.fill_mic_combo()
+        self.lang_combo = QComboBox()
+        for code, label in SPEECH_LANGS.items():
+            self.lang_combo.addItem(label, code)
+        self.lang_combo.setCurrentIndex(max(0, self.lang_combo.findData(self.cfg.get("speech_lang", ""))))
+        form.addRow("Язык речи:", self.lang_combo)
+
         self.eleven_edit = QLineEdit(self.cfg.get("elevenlabs_key", ""))
         self.eleven_edit.setEchoMode(QLineEdit.Password)
         self.eleven_edit.setPlaceholderText("Нужен, только если выбран голосовой ввод через ElevenLabs")
@@ -1598,6 +1710,8 @@ class MainWindow(QMainWindow):
         self.cfg["claude_key"] = self.claude_edit.text().strip()
         self.cfg["elevenlabs_key"] = self.eleven_edit.text().strip()
         self.cfg["stt_mode"] = self.stt_combo.currentData()
+        self.cfg["mic_name"] = self.mic_combo.currentData() or ""
+        self.cfg["speech_lang"] = self.lang_combo.currentData() or ""
         self.cfg["whisper_size"] = self.whisper_combo.currentData()
         self.cfg["autostart"] = self.autostart_cb.isChecked()
         problem = ""
@@ -1611,6 +1725,42 @@ class MainWindow(QMainWindow):
             problem = f"Не удалось сохранить: {e}"
         self.update_keys_status()
         QTimer.singleShot(500, lambda: self.finish_save(problem))
+
+    def fill_mic_combo(self):
+        self.mic_combo.clear()
+        self.mic_combo.addItem("Микрофон Windows по умолчанию", "")
+        try:
+            for name, _idx in list_microphones():
+                self.mic_combo.addItem(name, name)
+        except Exception as e:
+            self.mic_test_label.setText(f"Не удалось получить список микрофонов: {e}")
+        self.mic_combo.setCurrentIndex(max(0, self.mic_combo.findData(self.cfg.get("mic_name", ""))))
+
+    def test_microphone(self):
+        """Пишем 3 секунды и показываем громкость."""
+        rec = Recorder()
+        try:
+            rec.start(self.mic_combo.currentData() or "")
+        except Exception as e:
+            self.mic_test_label.setText(f"⚠ Микрофон не включился: {e}")
+            return
+        self.mic_test_label.setText("Скажите что-нибудь… 3 секунды")
+        ticks = {"n": 0, "peak": 0.0}
+        timer = QTimer(self)
+
+        def tick():
+            ticks["n"] += 1
+            bars = min(10, int(rec.level * 25 + 0.5))
+            self.mic_test_label.setText(f"Скажите что-нибудь…   {'▮' * bars}{'▯' * (10 - bars)}")
+            if ticks["n"] >= 15:
+                timer.stop()
+                rec.stop()
+                if rec.peak < 0.01:
+                    self.mic_test_label.setText(f"⚠ «{rec.device_name}» не слышит звук — выберите другой микрофон.")
+                else:
+                    self.mic_test_label.setText(f"✅ «{rec.device_name}» слышит вас. Не забудьте сохранить настройки.")
+        timer.timeout.connect(tick)
+        timer.start(200)
 
     def add_my_model(self, air, name=None):
         air = air.strip()
