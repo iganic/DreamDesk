@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
                                QTextEdit, QVBoxLayout, QWidget)
 
 APP_NAME = "DreamDesk"
-APP_VERSION = "0.3"
+APP_VERSION = "0.4"
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
 GALLERY_DIR = DATA_DIR / "gallery"
@@ -309,6 +309,38 @@ def size_options(model, w, h):
     return unique
 
 
+PHOTO_MODEL = "google:nano-banana@2.1"   # модель по умолчанию для работы с фото
+MAX_REFS = 6
+
+VISION_BOARD_TEMPLATE = (
+    "Доска желаний в виде обоев для рабочего стола. В центре — я, человек с фото: "
+    "сохрани моё лицо и внешность точь-в-точь, я улыбаюсь и выгляжу уверенно. "
+    "Вокруг меня красивым коллажем мои мечты: "
+    "[впишите свои мечты через запятую — например: белый катамаран в океане, "
+    "дом у моря, путешествие вокруг света]. "
+    "Тёплый вдохновляющий свет, гармоничная композиция, без надписей.")
+
+
+def understands_any_language(model):
+    return (model or "").startswith("google:")
+
+
+def upload_reference(path, key):
+    """Загружает фото в хранилище Runware и возвращает ссылку на него."""
+    import base64
+    with Image.open(path) as im:
+        im = ImageOps.exif_transpose(im).convert("RGB")
+        im.thumbnail((2048, 2048))
+        buf = __import__("io").BytesIO()
+        im.save(buf, "JPEG", quality=92)
+    data_uri = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+    items = runware_request([{"taskType": "mediaStorage", "taskUUID": str(uuid.uuid4()),
+                              "operation": "upload", "media": data_uri}], key, timeout=120)
+    if not items:
+        raise RuntimeError("Не удалось загрузить фото.")
+    return items[0].get("mediaURL") or items[0].get("mediaUUID")
+
+
 SIZE_WORDS = ("width", "height", "dimension", "resolution", "size", "aspect")
 
 
@@ -328,7 +360,7 @@ def runware_request(tasks, key, timeout=180):
     return data.get("data") or []
 
 
-def generate_image(prompt, width, height, cfg):
+def generate_image(prompt, width, height, cfg, refs=None):
     """Возвращает (картинка, цена, какой размер подошёл)."""
     key = cfg.get("runware_key", "").strip()
     if not key:
@@ -352,6 +384,8 @@ def generate_image(prompt, width, height, cfg):
             "includeCost": True,
         }
         task.update(size)
+        if refs:
+            task["inputs"] = {"referenceImages": list(refs)}
         try:
             items = runware_request([task], key)
         except RuntimeError as e:
@@ -382,15 +416,27 @@ class GenerateWorker(QThread):
     failed = Signal(str)
     progress = Signal(str)
 
-    def __init__(self, text, style, cfg, screen):
+    upload_cache = {}  # путь к фото -> ссылка в Runware (чтобы не грузить повторно)
+
+    def __init__(self, text, style, cfg, screen, refs=None):
         super().__init__()
         self.text, self.style, self.cfg, self.screen = text, style, dict(cfg), screen
+        self.refs = list(refs or [])
 
     def run(self):
         try:
             prompt = self.text
+            ref_urls = []
+            for i, path in enumerate(self.refs, 1):
+                self.progress.emit(f"Загружаю фото {i} из {len(self.refs)}…")
+                cache_key = (str(path), os.path.getmtime(path))
+                if cache_key not in self.upload_cache:
+                    self.upload_cache[cache_key] = upload_reference(path, self.cfg["runware_key"])
+                ref_urls.append(self.upload_cache[cache_key])
             detailed = len(self.text.split()) >= 15
-            if self.cfg.get("claude_key") and (has_cyrillic(self.text) or not detailed):
+            smart_model = understands_any_language(self.cfg.get("runware_model"))
+            if (self.cfg.get("claude_key") and not smart_model and not self.refs
+                    and (has_cyrillic(self.text) or not detailed)):
                 self.progress.emit("Перевожу и улучшаю запрос…")
                 prompt = improve_prompt(self.text, self.cfg)
             parts = [prompt, STYLES.get(self.style, ""), WALLPAPER_SUFFIX]
@@ -399,7 +445,7 @@ class GenerateWorker(QThread):
             sw, sh = self.screen
             gw, gh = generation_size(sw, sh)
             self.progress.emit("Рисую обои… (обычно 10–40 секунд)")
-            raw, cost, size_used = generate_image(full, gw, gh, self.cfg)
+            raw, cost, size_used = generate_image(full, gw, gh, self.cfg, ref_urls)
 
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             name = f"dream_{stamp}_{uuid.uuid4().hex[:6]}"
@@ -609,6 +655,24 @@ class MainWindow(QMainWindow):
         lay.addLayout(model_row)
         self.fill_model_combo()
 
+        self.refs = []
+        refs_row = QHBoxLayout()
+        attach_btn = QPushButton("📎 Добавить фото")
+        attach_btn.setToolTip("Своё фото или любая картинка — нейросеть возьмёт её за основу")
+        attach_btn.clicked.connect(self.pick_refs)
+        refs_row.addWidget(attach_btn)
+        board_btn = QPushButton("🌟 Доска желаний")
+        board_btn.setToolTip("Подставить шаблон запроса для доски желаний с вашим фото")
+        board_btn.clicked.connect(self.vision_board_template)
+        refs_row.addWidget(board_btn)
+        self.refs_box = QHBoxLayout()
+        refs_row.addLayout(self.refs_box)
+        self.refs_hint = QLabel("Фото можно и просто перетащить в это окно")
+        self.refs_hint.setObjectName("hint")
+        refs_row.addWidget(self.refs_hint)
+        refs_row.addStretch()
+        lay.addLayout(refs_row)
+
         row = QHBoxLayout()
         self.auto_set_cb = QCheckBox("Сразу поставить на рабочий стол")
         self.auto_set_cb.setChecked(self.cfg["auto_set"])
@@ -682,6 +746,73 @@ class MainWindow(QMainWindow):
     def on_model_chosen(self, index):
         self.set_cfg("runware_model", self.model_combo.itemData(index))
 
+    # ---- фото для нейросети
+    def pick_refs(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Выберите фото", str(Path.home() / "Pictures"), IMAGE_FILTER)
+        self.add_refs(paths)
+
+    def add_refs(self, paths):
+        for p in paths:
+            if p and os.path.isfile(p) and str(p) not in map(str, self.refs) and len(self.refs) < MAX_REFS:
+                self.refs.append(str(p))
+        self.redraw_refs()
+        if self.refs and not understands_any_language(self.cfg.get("runware_model")):
+            self.select_model(PHOTO_MODEL)
+            self.status_label.setText("С фото работает Nano Banana — переключил на неё.")
+
+    def remove_ref(self, path):
+        self.refs = [r for r in self.refs if r != path]
+        self.redraw_refs()
+
+    def redraw_refs(self):
+        while self.refs_box.count():
+            w = self.refs_box.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        for path in self.refs:
+            b = QPushButton()
+            pm = QPixmap(path)
+            if not pm.isNull():
+                b.setIcon(QIcon(pm.scaled(64, 64, Qt.KeepAspectRatioByExpanding,
+                                          Qt.SmoothTransformation)))
+                b.setIconSize(QSize(40, 40))
+            b.setText(" ✕")
+            b.setToolTip(f"{Path(path).name}\nНажмите, чтобы убрать")
+            b.clicked.connect(lambda _=False, p=path: self.remove_ref(p))
+            self.refs_box.addWidget(b)
+        self.refs_hint.setVisible(not self.refs)
+
+    def select_model(self, air):
+        if self.model_combo.findData(air) < 0:
+            self.add_my_model(air)
+        self.set_cfg("runware_model", air)
+        self.fill_model_combo()
+
+    def vision_board_template(self):
+        self.prompt_edit.setPlainText(VISION_BOARD_TEMPLATE)
+        for b in self.style_group.buttons():
+            b.setChecked(b.text() == "Без стиля")
+        if not self.refs:
+            self.status_label.setText("Теперь добавьте своё фото кнопкой «📎 Добавить фото» "
+                                      "и впишите мечты вместо текста в квадратных скобках.")
+        else:
+            self.status_label.setText("Впишите свои мечты вместо текста в квадратных скобках.")
+        self.prompt_edit.setFocus()
+
+    def edit_from_gallery(self, item):
+        self.refs = [str(GALLERY_DIR / item["file"])]
+        self.redraw_refs()
+        self.select_model(PHOTO_MODEL if not understands_any_language(self.cfg.get("runware_model"))
+                          else self.cfg["runware_model"])
+        self.prompt_edit.clear()
+        self.prompt_edit.setPlaceholderText(
+            "Что изменить? Например: добавь маршрут кругосветки и катамаран в Атлантике")
+        for b in self.style_group.buttons():
+            b.setChecked(b.text() == "Без стиля")
+        self.tabs.setCurrentIndex(0)
+        self.prompt_edit.setFocus()
+
     def selected_style(self):
         b = self.style_group.checkedButton()
         return b.text() if b else "Без стиля"
@@ -695,7 +826,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, APP_NAME, "Сначала вставьте ключ Runware во вкладке «Настройки».")
             self.tabs.setCurrentIndex(3)
             return
-        if has_cyrillic(text) and not self.cfg.get("claude_key"):
+        if (has_cyrillic(text) and not self.cfg.get("claude_key")
+                and not understands_any_language(self.cfg.get("runware_model"))):
             answer = QMessageBox.question(
                 self, APP_NAME,
                 "Нейросеть-художник плохо понимает русский и украинский — "
@@ -705,16 +837,16 @@ class MainWindow(QMainWindow):
                 "Всё равно рисовать с русским запросом?")
             if answer != QMessageBox.Yes:
                 return
-        self.start_generation(text, self.selected_style(), from_carousel=False)
+        self.start_generation(text, self.selected_style(), from_carousel=False, refs=self.refs)
 
-    def start_generation(self, text, style, from_carousel):
+    def start_generation(self, text, style, from_carousel, refs=None):
         if self.worker and self.worker.isRunning():
             return False
         self.carousel_job = from_carousel
         self.create_btn.setEnabled(False)
         self.busy_step = 0
         self.busy_timer.start(400)
-        self.worker = GenerateWorker(text, style, self.cfg, screen_size())
+        self.worker = GenerateWorker(text, style, self.cfg, screen_size(), refs)
         self.worker.progress.connect(self.status_label.setText)
         self.worker.done.connect(self.on_generated)
         self.worker.failed.connect(self.on_failed)
@@ -860,6 +992,7 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         a_set = menu.addAction("🖥 Поставить на рабочий стол")
         a_fav = menu.addAction("💔 Убрать из избранного" if item.get("favorite") else "❤ В избранное")
+        a_edit = menu.addAction("✏ Доработать эту картинку…")
         a_again = None
         if item.get("source") != "own":
             a_again = menu.addAction("✨ Создать похожие (тот же запрос)")
@@ -876,6 +1009,8 @@ class MainWindow(QMainWindow):
             for b in self.style_group.buttons():
                 b.setChecked(b.text() == item.get("style"))
             self.tabs.setCurrentIndex(0)
+        elif chosen == a_edit:
+            self.edit_from_gallery(item)
         elif chosen == a_export:
             self.export_image(item)
         elif chosen == a_del:
@@ -933,7 +1068,9 @@ class MainWindow(QMainWindow):
     def dropEvent(self, event):
         paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
         paths = [p for p in paths if Path(p).suffix.lower() in IMAGE_EXT and os.path.isfile(p)]
-        if paths:
+        if paths and self.tabs.currentIndex() == 0:
+            self.add_refs(paths)
+        elif paths:
             self.import_files(paths)
             self.tabs.setCurrentIndex(1)
 
