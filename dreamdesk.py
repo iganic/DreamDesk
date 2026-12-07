@@ -1642,14 +1642,22 @@ class MainWindow(QMainWindow):
         self.tray_menu = menu
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(
-            lambda reason: reason == QSystemTrayIcon.DoubleClick and self.show_window())
+            lambda reason: reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick)
+            and self.show_window())
         self.tray.show()
 
     def show_window(self):
         self.show()
-        self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        self.setWindowState((self.windowState() & ~Qt.WindowMinimized) | Qt.WindowActive)
         self.raise_()
         self.activateWindow()
+        if IS_WINDOWS:
+            try:  # Windows не всегда пускает окно наверх — просим явно
+                hwnd = int(self.winId())
+                ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                ctypes.windll.user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
 
     def closeEvent(self, event):
         event.ignore()
@@ -1675,6 +1683,12 @@ def main():
     socket = QLocalSocket()
     socket.connectToServer(APP_NAME + "_instance")
     if socket.waitForConnected(300):
+        print("DreamDesk уже запущен — показываю его окно.")
+        if IS_WINDOWS:
+            try:
+                ctypes.windll.user32.AllowSetForegroundWindow(-1)
+            except Exception:
+                pass
         socket.write(b"show")
         socket.flush()
         socket.waitForBytesWritten(300)
@@ -1691,6 +1705,9 @@ def main():
 
     store = Store()
     window = MainWindow(store, start_hidden="--tray" in sys.argv)
+    if "--tray" not in sys.argv:
+        QTimer.singleShot(300, window.show_window)
+        print("DreamDesk запущен. Значок — возле часов. Это окно не закрывайте, пока работаете.")
     server.newConnection.connect(lambda: (server.nextPendingConnection(), window.show_window()))
     return app.exec()
 
