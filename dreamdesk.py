@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
                                QTextEdit, QVBoxLayout, QWidget)
 
 APP_NAME = "DreamDesk"
-APP_VERSION = "0.9.1"
+APP_VERSION = "0.9.2"
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
 GALLERY_DIR = DATA_DIR / "gallery"
@@ -508,12 +508,9 @@ class OutpaintWorker(QThread):
             src.save(tmp, quality=95)
             self.progress.emit("Загружаю картинку…")
             url = upload_reference(tmp, self.cfg["runware_key"])
-            prompt = "seamless natural continuation of the same scene, photorealistic, same lighting"
-            if self.extra:
-                prompt = f"{self.extra}, " + prompt
             task = {
                 "taskType": "imageInference", "taskUUID": str(uuid.uuid4()),
-                "model": OUTPAINT_MODEL, "positivePrompt": prompt,
+                "model": OUTPAINT_MODEL,
                 "inputs": {"image": url}, "outpaint": ext,
                 "settings": {"autoCrop": False},
                 "numberResults": 1, "outputType": "URL", "outputFormat": "JPG", "includeCost": True,
@@ -1389,9 +1386,6 @@ class MainWindow(QMainWindow):
             zoom.addItem(label, value)
         zoom.setCurrentIndex(1)
         form.addRow("Насколько отдалить:", zoom)
-        extra = QLineEdit()
-        extra.setPlaceholderText("Необязательно: что дорисовать вокруг, например «дорогу, лес и небо»")
-        form.addRow("По краям:", extra)
         lay.addLayout(form)
         go = QPushButton("🔍 Отдалить")
         go.setObjectName("primary")
@@ -1408,7 +1402,7 @@ class MainWindow(QMainWindow):
         self.create_btn.setEnabled(False)
         self.busy_step = 0
         self.busy_timer.start(400)
-        self.worker = OutpaintWorker(item, zoom.currentData(), extra.text().strip(), self.cfg, screen_size())
+        self.worker = OutpaintWorker(item, zoom.currentData(), "", self.cfg, screen_size())
         self.worker.progress.connect(self.status_label.setText)
         self.worker.done.connect(self.on_generated)
         self.worker.failed.connect(self.on_failed)
