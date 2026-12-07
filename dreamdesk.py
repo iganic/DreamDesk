@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
                                QTextEdit, QVBoxLayout, QWidget)
 
 APP_NAME = "DreamDesk"
-APP_VERSION = "0.4"
+APP_VERSION = "0.5"
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
 GALLERY_DIR = DATA_DIR / "gallery"
@@ -75,6 +75,7 @@ SOURCES = {
 DEFAULT_CONFIG = {
     "runware_key": "",
     "claude_key": "",
+    "elevenlabs_key": "",
     "runware_model": "runware:101@1",
     "config_version": 2,
     "my_models": [],
@@ -518,6 +519,79 @@ QCheckBox::indicator { width: 18px; height: 18px; }
 """
 
 
+# ---------------------------------------------------------------- голос
+ELEVEN_STT_URL = "https://api.elevenlabs.io/v1/speech-to-text"
+MAX_RECORD_SECONDS = 120
+
+
+class Recorder:
+    """Запись с микрофона (16 кГц, моно)."""
+    RATE = 16000
+
+    def __init__(self):
+        self.frames = []
+        self.stream = None
+
+    def start(self):
+        import sounddevice as sd
+        self.frames = []
+        self.stream = sd.InputStream(samplerate=self.RATE, channels=1, dtype="int16",
+                                     callback=lambda data, n, t, st: self.frames.append(data.copy()))
+        self.stream.start()
+
+    def stop(self):
+        """Останавливает запись и возвращает WAV-файл в байтах."""
+        import io
+        import wave
+        if self.stream:
+            self.stream.stop()
+            self.stream.close()
+            self.stream = None
+        if not self.frames:
+            return b""
+        import numpy as np
+        audio = np.concatenate(self.frames)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(self.RATE)
+            w.writeframes(audio.tobytes())
+        return buf.getvalue()
+
+
+def transcribe(wav_bytes, key):
+    try:
+        r = requests.post(ELEVEN_STT_URL, headers={"xi-api-key": key},
+                          data={"model_id": "scribe_v2"},
+                          files={"file": ("voice.wav", wav_bytes, "audio/wav")}, timeout=120)
+    except requests.RequestException:
+        raise RuntimeError("Нет связи с ElevenLabs. Проверьте интернет.")
+    if r.status_code != 200:
+        try:
+            detail = r.json().get("detail")
+            msg = detail.get("message") if isinstance(detail, dict) else detail
+        except Exception:
+            msg = r.text[:200]
+        raise RuntimeError(f"ElevenLabs: {msg or r.status_code}")
+    return (r.json().get("text") or "").strip()
+
+
+class TranscribeWorker(QThread):
+    done = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, wav, key):
+        super().__init__()
+        self.wav, self.key = wav, key
+
+    def run(self):
+        try:
+            self.done.emit(transcribe(self.wav, self.key))
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
 class ModelSearchDialog(QDialog):
     def __init__(self, parent, key):
         super().__init__(parent)
@@ -627,7 +701,21 @@ class MainWindow(QMainWindow):
         self.prompt_edit.setPlaceholderText(
             "Например: осенний лес в тумане, лучи солнца сквозь деревья, тишина")
         self.prompt_edit.setFixedHeight(80)
-        lay.addWidget(self.prompt_edit)
+        prompt_row = QHBoxLayout()
+        prompt_row.addWidget(self.prompt_edit, 1)
+        self.mic_btn = QPushButton("🎤")
+        self.mic_btn.setFixedSize(80, 80)
+        self.mic_btn.setStyleSheet("font-size: 30px;")
+        self.mic_btn.setToolTip("Надиктовать запрос голосом. Нажмите, говорите, нажмите ещё раз.")
+        self.mic_btn.clicked.connect(self.toggle_recording)
+        prompt_row.addWidget(self.mic_btn)
+        lay.addLayout(prompt_row)
+        self.recorder = Recorder()
+        self.recording = False
+        self.record_seconds = 0
+        self.record_timer = QTimer(self)
+        self.record_timer.timeout.connect(self.record_tick)
+        self.stt_worker = None
 
         style_row = QHBoxLayout()
         style_row.addWidget(QLabel("Стиль:"))
@@ -745,6 +833,68 @@ class MainWindow(QMainWindow):
 
     def on_model_chosen(self, index):
         self.set_cfg("runware_model", self.model_combo.itemData(index))
+
+    # ---- голосовой ввод
+    def toggle_recording(self):
+        if self.recording:
+            self.finish_recording()
+            return
+        if self.stt_worker and self.stt_worker.isRunning():
+            return
+        if not self.cfg.get("elevenlabs_key"):
+            QMessageBox.information(self, APP_NAME,
+                                    "Для голосового ввода вставьте ключ ElevenLabs во вкладке «Настройки».")
+            self.tabs.setCurrentIndex(3)
+            return
+        try:
+            self.recorder.start()
+        except Exception as e:
+            QMessageBox.warning(self, APP_NAME, f"Не получилось включить микрофон.\n\n{e}")
+            return
+        self.recording = True
+        self.record_seconds = 0
+        self.mic_btn.setText("⏹")
+        self.mic_btn.setStyleSheet("font-size: 30px; background:#c62f4a; border-color:#ff5c7a;")
+        self.status_label.setText("🔴 Говорите… Нажмите ⏹, когда закончите.")
+        self.record_timer.start(1000)
+
+    def record_tick(self):
+        self.record_seconds += 1
+        self.status_label.setText(f"🔴 Говорите… {self.record_seconds} сек. Нажмите ⏹, когда закончите.")
+        if self.record_seconds >= MAX_RECORD_SECONDS:
+            self.finish_recording()
+
+    def finish_recording(self):
+        self.record_timer.stop()
+        self.recording = False
+        wav = self.recorder.stop()
+        self.mic_btn.setText("⏳")
+        self.mic_btn.setEnabled(False)
+        self.mic_btn.setStyleSheet("font-size: 30px;")
+        if len(wav) < 16000:  # меньше полсекунды
+            self.reset_mic()
+            self.status_label.setText("Ничего не записалось — попробуйте ещё раз.")
+            return
+        self.status_label.setText("Распознаю речь…")
+        self.stt_worker = TranscribeWorker(wav, self.cfg["elevenlabs_key"])
+        self.stt_worker.done.connect(self.on_transcribed)
+        self.stt_worker.failed.connect(lambda m: (self.reset_mic(),
+                                                  self.status_label.setText(f"Голос: {m}")))
+        self.stt_worker.start()
+
+    def on_transcribed(self, text):
+        self.reset_mic()
+        if not text:
+            self.status_label.setText("Не удалось разобрать слова — попробуйте ещё раз.")
+            return
+        current = self.prompt_edit.toPlainText().rstrip()
+        self.prompt_edit.setPlainText(f"{current} {text}".strip())
+        self.status_label.setText("✅ Текст добавлен. Можно поправить руками или надиктовать ещё.")
+
+    def reset_mic(self):
+        self.mic_btn.setText("🎤")
+        self.mic_btn.setEnabled(True)
+        self.mic_btn.setStyleSheet("font-size: 30px;")
 
     # ---- фото для нейросети
     def pick_refs(self):
@@ -1279,6 +1429,11 @@ class MainWindow(QMainWindow):
         self.claude_edit.setPlaceholderText("Необязательно — для перевода и улучшения запросов")
         form.addRow("Ключ Claude:", self.claude_edit)
 
+        self.eleven_edit = QLineEdit(self.cfg.get("elevenlabs_key", ""))
+        self.eleven_edit.setEchoMode(QLineEdit.Password)
+        self.eleven_edit.setPlaceholderText("Необязательно — для голосового ввода 🎤")
+        form.addRow("Ключ ElevenLabs:", self.eleven_edit)
+
         self.autostart_cb = QCheckBox("Запускать DreamDesk вместе с Windows (нужно для карусели)")
         self.autostart_cb.setChecked(self.cfg["autostart"])
         form.addRow(self.autostart_cb)
@@ -1311,6 +1466,7 @@ class MainWindow(QMainWindow):
         QApplication.processEvents()
         self.cfg["runware_key"] = self.runware_edit.text().strip()
         self.cfg["claude_key"] = self.claude_edit.text().strip()
+        self.cfg["elevenlabs_key"] = self.eleven_edit.text().strip()
         self.cfg["autostart"] = self.autostart_cb.isChecked()
         problem = ""
         try:
@@ -1373,7 +1529,9 @@ class MainWindow(QMainWindow):
         self.keys_status.setText(
             f"🔑 Ключ Runware: {show(self.cfg['runware_key'])}\n"
             f"🔑 Ключ Claude: {show(self.cfg['claude_key'])}"
-            + ("" if self.cfg["claude_key"] else "  — без него пишите запросы по-английски"))
+            + ("" if self.cfg["claude_key"] else "  — без него для FLUX пишите по-английски")
+            + f"\n🎤 Ключ ElevenLabs: {show(self.cfg.get('elevenlabs_key', ''))}"
+            + ("" if self.cfg.get("elevenlabs_key") else "  — нужен для голосового ввода"))
 
     # ------------------------------------------------ общее
     def set_cfg(self, key, value, refresh_status=False):
