@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
                                QTextEdit, QVBoxLayout, QWidget)
 
 APP_NAME = "DreamDesk"
-APP_VERSION = "0.8"
+APP_VERSION = "0.8.1"
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
 GALLERY_DIR = DATA_DIR / "gallery"
@@ -668,6 +668,22 @@ def models_dir_mb():
     return total / 1024 / 1024
 
 
+def wav_to_whisper_audio(wav_bytes):
+    """WAV -> массив 16 кГц для Whisper (без библиотеки PyAV, с которой бывают сбои)."""
+    import io
+    import wave
+    import numpy as np
+    with wave.open(io.BytesIO(wav_bytes)) as w:
+        rate, channels = w.getframerate(), w.getnchannels()
+        audio = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+    if channels > 1:
+        audio = audio.reshape(-1, channels).mean(axis=1)
+    if rate != 16000 and len(audio):
+        new_len = int(len(audio) * 16000 / rate)
+        audio = np.interp(np.linspace(0, len(audio) - 1, new_len), np.arange(len(audio)), audio)
+    return audio.astype(np.float32)
+
+
 def transcribe_local(wav_bytes, size, progress=None, language=None):
     """Распознавание речи прямо на компьютере (Whisper), без интернета."""
     try:
@@ -688,12 +704,13 @@ def transcribe_local(wav_bytes, size, progress=None, language=None):
         progress("Распознаю речь на компьютере…")
     import io
     model = _whisper_cache[size]
-    segments, info = model.transcribe(io.BytesIO(wav_bytes), beam_size=1, vad_filter=True,
+    audio = wav_to_whisper_audio(wav_bytes)
+    segments, info = model.transcribe(audio, beam_size=1, vad_filter=True,
                                       language=language or None)
     text = " ".join(seg.text.strip() for seg in segments).strip()
     log(f"Whisper: язык {getattr(info, 'language', '?')}, текст: {text!r}")
     if not text:  # фильтр тишины мог отрезать тихую речь — пробуем без него
-        segments, info = model.transcribe(io.BytesIO(wav_bytes), beam_size=1, vad_filter=False,
+        segments, info = model.transcribe(audio, beam_size=1, vad_filter=False,
                                           language=language or None)
         text = " ".join(seg.text.strip() for seg in segments).strip()
         log(f"Whisper без фильтра тишины: {text!r}")
