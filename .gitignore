@@ -7,3 +7,4 @@ __pycache__/
 *.pyc
 dreamdesk.log
 last_voice.wav
+last_outpaint_raw.jpg

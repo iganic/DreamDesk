@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
                                QTextEdit, QVBoxLayout, QWidget)
 
 APP_NAME = "DreamDesk"
-APP_VERSION = "0.9.2"
+APP_VERSION = "0.9.3"
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
 GALLERY_DIR = DATA_DIR / "gallery"
@@ -82,6 +82,10 @@ DEFAULT_CONFIG = {
     "frame_enabled": False,
     "frame_color": "#6fa8dc",
     "frame_width": 140,
+    "frame_left": 8,
+    "frame_right": 8,
+    "frame_top": 12,
+    "frame_bottom": 12,
     "frame_opacity": 45,
     "frame_blur": True,
     "frame_line": True,
@@ -431,10 +435,16 @@ def apply_frame(img, cfg):
     """Полупрозрачная рамка по краям экрана, чтобы значки хорошо читались."""
     img = img.convert("RGB")
     w, h = img.size
-    t = max(20, int(cfg.get("frame_width", 140) * w / 1920))
-    radius = int(t * 0.6)
+    # ширина каждой стороны — в процентах от экрана
+    L = int(w * cfg.get("frame_left", 8) / 100)
+    R = int(w * cfg.get("frame_right", 8) / 100)
+    T = int(h * cfg.get("frame_top", 12) / 100)
+    B = int(h * cfg.get("frame_bottom", 12) / 100)
+    inner = (L, T, max(L + 10, w - R), max(T + 10, h - B))
+    t = max(20, min(x for x in (L, R, T, B) if x > 0) if any((L, R, T, B)) else 20)
+    radius = int(min(t * 0.6, 80 * w / 1920))
     band = Image.new("L", (w, h), 255)
-    ImageDraw.Draw(band).rounded_rectangle((t, t, w - t, h - t), radius=radius, fill=0)
+    ImageDraw.Draw(band).rounded_rectangle(inner, radius=radius, fill=0)
     result = img
     if cfg.get("frame_blur", True):
         blurred = img.filter(ImageFilter.GaussianBlur(max(6, t // 8)))
@@ -447,7 +457,7 @@ def apply_frame(img, cfg):
     result = Image.alpha_composite(result.convert("RGBA"), layer)
     if cfg.get("frame_line", True):
         line = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        ImageDraw.Draw(line).rounded_rectangle((t, t, w - t, h - t), radius=radius,
+        ImageDraw.Draw(line).rounded_rectangle(inner, radius=radius,
                                                outline=(255, 255, 255, 110), width=max(2, w // 900))
         result = Image.alpha_composite(result, line)
     return result.convert("RGB")
@@ -524,6 +534,12 @@ class OutpaintWorker(QThread):
             img.raise_for_status()
             with Image.open(io.BytesIO(img.content)) as im:
                 out = im.convert("RGB")
+            log(f"Отдалить: нейросеть вернула {out.size[0]}x{out.size[1]}, "
+                f"ожидалось {src_w + ext['left'] + ext['right']}x{src_h + ext['top'] + ext['bottom']}")
+            try:
+                out.save(LOG_DIR / "last_outpaint_raw.jpg", quality=90)
+            except Exception:
+                pass
             full_w = src_w + ext["left"] + ext["right"]
             full_h = src_h + ext["top"] + ext["bottom"]
             if out.size != (full_w, full_h):
@@ -2094,8 +2110,22 @@ class MainWindow(QMainWindow):
             sl.setRange(lo, hi)
             sl.setValue(int(value))
             return sl
-        self.fr_width = slider(40, 320, self.cfg.get("frame_width", 140))
-        form.addRow("Ширина:", self.fr_width)
+        self.fr_sides = {}
+        for key, label, hi in (("frame_left", "Слева", 35), ("frame_right", "Справа", 35),
+                               ("frame_top", "Сверху", 40), ("frame_bottom", "Снизу", 40)):
+            row = QHBoxLayout()
+            sl = slider(0, hi, self.cfg.get(key, 8))
+            value = QLabel(f"{sl.value()}%")
+            value.setFixedWidth(44)
+            sl.valueChanged.connect(lambda v, lab=value: lab.setText(f"{v}%"))
+            row.addWidget(sl, 1)
+            row.addWidget(value)
+            form.addRow(f"{label}:", row)
+            self.fr_sides[key] = sl
+        same = QPushButton("↔ Сделать все стороны как «Слева»")
+        same.clicked.connect(lambda: [sl.setValue(self.fr_sides["frame_left"].value())
+                                      for k, sl in self.fr_sides.items() if k != "frame_left"])
+        form.addRow("", same)
         self.fr_opacity = slider(10, 90, self.cfg.get("frame_opacity", 45))
         form.addRow("Прозрачность:", self.fr_opacity)
         self.fr_blur = QCheckBox("Размыть картинку под рамкой (эффект матового стекла)")
@@ -2121,7 +2151,7 @@ class MainWindow(QMainWindow):
         self.fr_timer.setSingleShot(True)
         self.fr_timer.timeout.connect(self.update_frame_preview)
         for sig in (self.fr_enabled.toggled, self.fr_blur.toggled, self.fr_line.toggled,
-                    self.fr_width.valueChanged, self.fr_opacity.valueChanged,
+                    *[sl.valueChanged for sl in self.fr_sides.values()], self.fr_opacity.valueChanged,
                     self.fr_color_group.buttonClicked):
             sig.connect(lambda *_: self.on_frame_changed())
         return w
@@ -2139,7 +2169,8 @@ class MainWindow(QMainWindow):
         if b is not None:
             self.cfg["frame_color"] = b.property("code")
         self.cfg["frame_enabled"] = self.fr_enabled.isChecked()
-        self.cfg["frame_width"] = self.fr_width.value()
+        for key, sl in self.fr_sides.items():
+            self.cfg[key] = sl.value()
         self.cfg["frame_opacity"] = self.fr_opacity.value()
         self.cfg["frame_blur"] = self.fr_blur.isChecked()
         self.cfg["frame_line"] = self.fr_line.isChecked()
