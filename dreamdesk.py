@@ -1,0 +1,925 @@
+# -*- coding: utf-8 -*-
+"""
+DreamDesk 0.1 — генератор обоев для рабочего стола Windows.
+Создаёт обои по запросу через нейросеть (Runware), ставит их на рабочий стол,
+хранит галерею и умеет менять обои по расписанию (карусель).
+"""
+import ctypes
+import json
+import os
+import random
+import sys
+import uuid
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import requests
+from PIL import Image, ImageOps
+from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import (QAction, QColor, QFont, QIcon, QLinearGradient,
+                           QPainter, QPixmap)
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
+                               QComboBox, QFormLayout, QHBoxLayout, QLabel,
+                               QLineEdit, QListWidget, QListWidgetItem,
+                               QMainWindow, QMenu, QMessageBox, QPushButton,
+                               QSpinBox, QSystemTrayIcon, QTabWidget,
+                               QTextEdit, QVBoxLayout, QWidget)
+
+APP_NAME = "DreamDesk"
+APP_VERSION = "0.1"
+
+DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
+GALLERY_DIR = DATA_DIR / "gallery"
+CONFIG_FILE = DATA_DIR / "config.json"
+GALLERY_FILE = DATA_DIR / "gallery.json"
+
+RUNWARE_URL = "https://api.runware.ai/v1"
+CLAUDE_URL = "https://api.anthropic.com/v1/messages"
+
+# Стили: название на экране -> что добавляем к запросу для нейросети
+STYLES = {
+    "Без стиля": "",
+    "3D": "3D render, volumetric lighting, depth of field, glossy materials, "
+          "octane render, ultra detailed, cinematic",
+    "Космос": "deep space, nebulae, galaxies, stars, cosmic colors, epic scale",
+    "Природа": "breathtaking nature landscape, golden hour light, "
+               "photorealistic, high detail",
+    "Эзотерика": "mystical atmosphere, sacred geometry, ethereal glow, "
+                 "magical symbols, spiritual, dreamlike",
+    "Фэнтези": "fantasy art, epic landscape, magical world, rich colors",
+    "Минимализм": "minimalist, clean composition, soft gradients, "
+                  "lots of negative space, calm",
+}
+WALLPAPER_SUFFIX = "desktop wallpaper, wide composition, no text, no watermark, no letters"
+
+UNITS = {"часов": 1, "дней": 24, "недель": 24 * 7}
+SOURCES = {
+    "gallery": "Из галереи (без интернета)",
+    "favorites": "Только избранные",
+    "generate": "Создавать новые по теме",
+    "mixed": "Новые по теме, без интернета — из галереи",
+}
+
+DEFAULT_CONFIG = {
+    "runware_key": "",
+    "claude_key": "",
+    "runware_model": "runware:100@1",
+    "claude_model": "claude-haiku-5-5",
+    "auto_set": True,
+    "autostart": False,
+    "carousel_enabled": False,
+    "interval_value": 1,
+    "interval_unit": "недель",
+    "source": "gallery",
+    "theme": "",
+    "theme_style": "Без стиля",
+    "order": "random",
+    "last_change": None,
+    "seq_index": 0,
+    "tray_hint_shown": False,
+}
+
+IS_WINDOWS = sys.platform == "win32"
+
+
+# ---------------------------------------------------------------- хранилище
+def load_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+class Store:
+    def __init__(self):
+        GALLERY_DIR.mkdir(parents=True, exist_ok=True)
+        self.config = dict(DEFAULT_CONFIG)
+        self.config.update(load_json(CONFIG_FILE, {}))
+        self.gallery = load_json(GALLERY_FILE, [])
+        # убираем записи, у которых пропал файл
+        self.gallery = [g for g in self.gallery if (GALLERY_DIR / g["file"]).exists()]
+
+    def save_config(self):
+        save_json(CONFIG_FILE, self.config)
+
+    def save_gallery(self):
+        save_json(GALLERY_FILE, self.gallery)
+
+    def add_image(self, item):
+        self.gallery.insert(0, item)
+        self.save_gallery()
+
+    def remove_image(self, item):
+        for name in (item["file"], item.get("thumb", "")):
+            if name:
+                try:
+                    (GALLERY_DIR / name).unlink()
+                except Exception:
+                    pass
+        self.gallery = [g for g in self.gallery if g["file"] != item["file"]]
+        self.save_gallery()
+
+
+# ---------------------------------------------------------------- Windows
+def set_wallpaper(path):
+    """Ставит картинку на рабочий стол Windows."""
+    if not IS_WINDOWS:
+        print("[тест] обои были бы установлены:", path)
+        return True
+    import winreg
+    try:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop",
+                             0, winreg.KEY_SET_VALUE)
+        winreg.SetValueEx(key, "WallpaperStyle", 0, winreg.REG_SZ, "10")  # «Заполнение»
+        winreg.SetValueEx(key, "TileWallpaper", 0, winreg.REG_SZ, "0")
+        winreg.CloseKey(key)
+    except Exception:
+        pass
+    SPI_SETDESKWALLPAPER = 20
+    flags = 0x01 | 0x02  # сохранить в профиле и оповестить систему
+    return bool(ctypes.windll.user32.SystemParametersInfoW(
+        SPI_SETDESKWALLPAPER, 0, str(path), flags))
+
+
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def set_autostart(enabled):
+    if not IS_WINDOWS:
+        return
+    import winreg
+    if getattr(sys, "frozen", False):
+        command = f'"{sys.executable}" --tray'
+    else:
+        pyw = Path(sys.executable).with_name("pythonw.exe")
+        exe = pyw if pyw.exists() else Path(sys.executable)
+        command = f'"{exe}" "{Path(__file__).resolve()}" --tray'
+    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE)
+    try:
+        if enabled:
+            winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, command)
+        else:
+            try:
+                winreg.DeleteValue(key, APP_NAME)
+            except FileNotFoundError:
+                pass
+    finally:
+        winreg.CloseKey(key)
+
+
+def screen_size():
+    screen = QApplication.primaryScreen()
+    ratio = screen.devicePixelRatio()
+    size = screen.size()
+    w, h = int(size.width() * ratio), int(size.height() * ratio)
+    return max(w, 640), max(h, 480)
+
+
+def generation_size(sw, sh):
+    """Размер для нейросети: кратно 64, не больше 2048, пропорции экрана."""
+    def r64(v):
+        return max(128, min(2048, int(round(v / 64.0)) * 64))
+    if sw >= sh:
+        w = r64(min(sw, 2048))
+        h = r64(w * sh / sw)
+    else:
+        h = r64(min(sh, 2048))
+        w = r64(h * sw / sh)
+    return w, h
+
+
+# ---------------------------------------------------------------- нейросети
+def has_cyrillic(text):
+    return any("а" <= ch.lower() <= "я" or ch.lower() in "ёіїєґ" for ch in text)
+
+
+def improve_prompt(text, cfg):
+    """Переводит запрос на английский и делает его подробнее (через Claude).
+    Если ключа нет или ошибка — возвращает текст как есть."""
+    key = cfg.get("claude_key", "").strip()
+    if not key:
+        return text
+    instruction = (
+        "You write prompts for an image generation model that makes desktop wallpapers. "
+        "Turn the user's request (it may be in Russian or Ukrainian) into one vivid English "
+        "prompt of 30-60 words: subject, setting, lighting, colors, mood. "
+        "Reply with the prompt only, no quotes, no explanations.\n\nRequest: " + text)
+    try:
+        r = requests.post(
+            CLAUDE_URL,
+            headers={"x-api-key": key, "anthropic-version": "2023-06-01",
+                     "content-type": "application/json"},
+            json={"model": cfg.get("claude_model") or "claude-haiku-5-5",
+                  "max_tokens": 300,
+                  "messages": [{"role": "user", "content": instruction}]},
+            timeout=40)
+        r.raise_for_status()
+        out = "".join(b.get("text", "") for b in r.json().get("content", []))
+        return out.strip() or text
+    except Exception:
+        return text
+
+
+def generate_image(prompt, width, height, cfg):
+    key = cfg.get("runware_key", "").strip()
+    if not key:
+        raise RuntimeError("Не указан ключ Runware. Откройте вкладку «Настройки».")
+    task = {
+        "taskType": "imageInference",
+        "taskUUID": str(uuid.uuid4()),
+        "positivePrompt": prompt[:2900],
+        "width": width,
+        "height": height,
+        "model": cfg.get("runware_model") or "runware:100@1",
+        "numberResults": 1,
+        "outputType": "URL",
+        "outputFormat": "JPG",
+    }
+    try:
+        r = requests.post(RUNWARE_URL, json=[task],
+                          headers={"Authorization": f"Bearer {key}"}, timeout=180)
+    except requests.RequestException:
+        raise RuntimeError("Нет связи с сервером. Проверьте интернет.")
+    try:
+        data = r.json()
+    except ValueError:
+        raise RuntimeError(f"Сервер ответил странно (код {r.status_code}).")
+    if data.get("errors"):
+        msg = data["errors"][0].get("message", "неизвестная ошибка")
+        raise RuntimeError(f"Runware: {msg}")
+    items = data.get("data") or []
+    if not items or not items[0].get("imageURL"):
+        raise RuntimeError("Нейросеть не вернула картинку. Попробуйте ещё раз.")
+    img = requests.get(items[0]["imageURL"], timeout=120)
+    img.raise_for_status()
+    return img.content
+
+
+class GenerateWorker(QThread):
+    done = Signal(dict)
+    failed = Signal(str)
+    progress = Signal(str)
+
+    def __init__(self, text, style, cfg, screen):
+        super().__init__()
+        self.text, self.style, self.cfg, self.screen = text, style, dict(cfg), screen
+
+    def run(self):
+        try:
+            prompt = self.text
+            if self.cfg.get("claude_key"):
+                self.progress.emit("Улучшаю запрос…")
+                prompt = improve_prompt(self.text, self.cfg)
+            parts = [prompt, STYLES.get(self.style, ""), WALLPAPER_SUFFIX]
+            full = ", ".join(p for p in parts if p)
+            sw, sh = self.screen
+            gw, gh = generation_size(sw, sh)
+            self.progress.emit("Рисую обои… (обычно 10–40 секунд)")
+            raw = generate_image(full, gw, gh, self.cfg)
+
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            name = f"dream_{stamp}_{uuid.uuid4().hex[:6]}"
+            tmp = GALLERY_DIR / f"{name}_raw"
+            tmp.write_bytes(raw)
+            with Image.open(tmp) as im:
+                im = im.convert("RGB")
+                fitted = ImageOps.fit(im, (sw, sh), Image.LANCZOS)
+                fitted.save(GALLERY_DIR / f"{name}.jpg", quality=95)
+                thumb = fitted.copy()
+                thumb.thumbnail((360, 360))
+                thumb.save(GALLERY_DIR / f"{name}_thumb.jpg", quality=85)
+            tmp.unlink(missing_ok=True)
+            self.done.emit({
+                "file": f"{name}.jpg",
+                "thumb": f"{name}_thumb.jpg",
+                "prompt": self.text,
+                "style": self.style,
+                "created": datetime.now().isoformat(timespec="seconds"),
+                "favorite": False,
+            })
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
+# ---------------------------------------------------------------- интерфейс
+def make_app_icon():
+    pm = QPixmap(256, 256)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    g = QLinearGradient(0, 0, 256, 256)
+    g.setColorAt(0, QColor("#7c4dff"))
+    g.setColorAt(1, QColor("#00bcd4"))
+    p.setBrush(g)
+    p.setPen(Qt.NoPen)
+    p.drawRoundedRect(8, 8, 240, 240, 56, 56)
+    p.setPen(QColor("white"))
+    f = QFont("Segoe UI", 120, QFont.Bold)
+    p.setFont(f)
+    p.drawText(pm.rect(), Qt.AlignCenter, "D")
+    p.end()
+    return QIcon(pm)
+
+
+STYLE_SHEET = """
+QWidget { background: #14121c; color: #e8e6f0; font-family: 'Segoe UI'; font-size: 14px; }
+QTabWidget::pane { border: 1px solid #2c2840; border-radius: 10px; top: -1px; }
+QTabBar::tab { background: #1c1928; padding: 10px 22px; border-top-left-radius: 8px;
+               border-top-right-radius: 8px; margin-right: 2px; color: #a9a4c0; }
+QTabBar::tab:selected { background: #2a2540; color: #ffffff; }
+QTextEdit, QLineEdit, QSpinBox, QComboBox { background: #1f1c2c; border: 1px solid #353050;
+               border-radius: 8px; padding: 6px; selection-background-color: #7c4dff; }
+QTextEdit:focus, QLineEdit:focus { border: 1px solid #7c4dff; }
+QPushButton { background: #2a2540; border: 1px solid #3a3456; border-radius: 8px; padding: 8px 14px; }
+QPushButton:hover { background: #352f52; }
+QPushButton:checked { background: #7c4dff; border-color: #9d7bff; color: white; }
+QPushButton#primary { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #7c4dff, stop:1 #00bcd4);
+               color: white; font-size: 16px; font-weight: bold; padding: 12px; border: none; }
+QPushButton#primary:disabled { background: #3a3456; color: #8a85a0; }
+QListWidget { background: #1a1725; border: none; border-radius: 10px; }
+QListWidget::item:selected { background: #3a2f6a; border-radius: 8px; }
+QLabel#hint { color: #8f8aa8; font-size: 12px; }
+QLabel#title { font-size: 22px; font-weight: bold; }
+QCheckBox::indicator { width: 18px; height: 18px; }
+"""
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, store, start_hidden=False):
+        super().__init__()
+        self.store = store
+        self.cfg = store.config
+        self.worker = None
+        self.current = None  # последняя созданная картинка
+        self.carousel_job = False
+
+        self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
+        self.setWindowIcon(make_app_icon())
+        self.resize(1000, 720)
+
+        tabs = QTabWidget()
+        tabs.addTab(self.build_create_tab(), "✨ Создать")
+        tabs.addTab(self.build_gallery_tab(), "🖼 Галерея")
+        tabs.addTab(self.build_carousel_tab(), "🔄 Карусель")
+        tabs.addTab(self.build_settings_tab(), "⚙ Настройки")
+        self.tabs = tabs
+        self.setCentralWidget(tabs)
+
+        self.build_tray()
+        self.refresh_gallery()
+        self.update_carousel_status()
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.carousel_tick)
+        self.timer.start(60 * 1000)
+        QTimer.singleShot(5000, self.carousel_tick)  # догоняем пропущенную смену
+
+        if not self.cfg["runware_key"]:
+            self.tabs.setCurrentIndex(3)
+        if not start_hidden:
+            self.show()
+
+    # ------------------------------------------------ вкладка «Создать»
+    def build_create_tab(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(20, 20, 20, 20)
+        title = QLabel("Опишите обои своей мечты")
+        title.setObjectName("title")
+        lay.addWidget(title)
+
+        self.prompt_edit = QTextEdit()
+        self.prompt_edit.setPlaceholderText(
+            "Например: осенний лес в тумане, лучи солнца сквозь деревья, тишина")
+        self.prompt_edit.setFixedHeight(80)
+        lay.addWidget(self.prompt_edit)
+
+        style_row = QHBoxLayout()
+        style_row.addWidget(QLabel("Стиль:"))
+        self.style_group = QButtonGroup(self)
+        self.style_group.setExclusive(True)
+        for i, name in enumerate(STYLES):
+            b = QPushButton(name)
+            b.setCheckable(True)
+            if i == 0:
+                b.setChecked(True)
+            self.style_group.addButton(b)
+            style_row.addWidget(b)
+        style_row.addStretch()
+        lay.addLayout(style_row)
+
+        row = QHBoxLayout()
+        self.auto_set_cb = QCheckBox("Сразу поставить на рабочий стол")
+        self.auto_set_cb.setChecked(self.cfg["auto_set"])
+        self.auto_set_cb.toggled.connect(lambda v: self.set_cfg("auto_set", v))
+        row.addWidget(self.auto_set_cb)
+        row.addStretch()
+        lay.addLayout(row)
+
+        self.create_btn = QPushButton("Создать обои")
+        self.create_btn.setObjectName("primary")
+        self.create_btn.clicked.connect(self.on_create)
+        lay.addWidget(self.create_btn)
+
+        self.status_label = QLabel("")
+        self.status_label.setObjectName("hint")
+        lay.addWidget(self.status_label)
+
+        self.preview = QLabel("Здесь появится картинка")
+        self.preview.setAlignment(Qt.AlignCenter)
+        self.preview.setMinimumHeight(300)
+        self.preview.setStyleSheet("background:#1a1725; border-radius:12px; color:#5f5a78;")
+        lay.addWidget(self.preview, 1)
+
+        actions = QHBoxLayout()
+        self.set_btn = QPushButton("🖥 Поставить на рабочий стол")
+        self.set_btn.clicked.connect(lambda: self.current and self.apply_wallpaper(self.current))
+        self.fav_btn = QPushButton("❤ В избранное")
+        self.fav_btn.clicked.connect(self.toggle_current_favorite)
+        for b in (self.set_btn, self.fav_btn):
+            b.setEnabled(False)
+            actions.addWidget(b)
+        actions.addStretch()
+        lay.addLayout(actions)
+        return w
+
+    def selected_style(self):
+        b = self.style_group.checkedButton()
+        return b.text() if b else "Без стиля"
+
+    def on_create(self):
+        text = self.prompt_edit.toPlainText().strip()
+        if not text:
+            self.status_label.setText("Сначала напишите, что нарисовать.")
+            return
+        if has_cyrillic(text) and not self.cfg.get("claude_key"):
+            self.status_label.setText(
+                "Совет: нейросеть лучше понимает английский. Добавьте ключ Claude "
+                "в настройках — DreamDesk будет переводить запросы сам.")
+        self.start_generation(text, self.selected_style(), from_carousel=False)
+
+    def start_generation(self, text, style, from_carousel):
+        if self.worker and self.worker.isRunning():
+            return False
+        self.carousel_job = from_carousel
+        self.create_btn.setEnabled(False)
+        self.worker = GenerateWorker(text, style, self.cfg, screen_size())
+        self.worker.progress.connect(self.status_label.setText)
+        self.worker.done.connect(self.on_generated)
+        self.worker.failed.connect(self.on_failed)
+        self.worker.start()
+        return True
+
+    def on_generated(self, item):
+        self.create_btn.setEnabled(True)
+        self.store.add_image(item)
+        self.current = item
+        self.show_preview(item)
+        self.refresh_gallery()
+        if self.carousel_job or self.cfg["auto_set"]:
+            self.apply_wallpaper(item, from_carousel=self.carousel_job)
+            self.status_label.setText("Готово! Обои стоят на рабочем столе.")
+        else:
+            self.status_label.setText("Готово! Картинка сохранена в галерею.")
+
+    def on_failed(self, message):
+        self.create_btn.setEnabled(True)
+        if self.carousel_job:
+            self.carousel_job = False
+            if self.cfg["source"] == "mixed" and self.change_from_gallery(any_image=True):
+                self.status_label.setText("Нет связи — обои взяты из галереи.")
+                return
+            self.status_label.setText(f"Карусель: не получилось — {message}")
+            return
+        self.status_label.setText(f"Ошибка: {message}")
+
+    def show_preview(self, item):
+        pm = QPixmap(str(GALLERY_DIR / item["file"]))
+        if not pm.isNull():
+            self.preview.setPixmap(pm.scaled(self.preview.size(), Qt.KeepAspectRatio,
+                                             Qt.SmoothTransformation))
+        self.set_btn.setEnabled(True)
+        self.fav_btn.setEnabled(True)
+        self.fav_btn.setText("💔 Убрать из избранного" if item.get("favorite") else "❤ В избранное")
+
+    def toggle_current_favorite(self):
+        if self.current:
+            self.toggle_favorite(self.current)
+            self.show_preview(self.current)
+
+    # ------------------------------------------------ вкладка «Галерея»
+    def build_gallery_tab(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(20, 20, 20, 20)
+        top = QHBoxLayout()
+        self.gallery_info = QLabel("")
+        top.addWidget(self.gallery_info)
+        top.addStretch()
+        self.fav_only_cb = QCheckBox("Только избранные")
+        self.fav_only_cb.toggled.connect(self.refresh_gallery)
+        top.addWidget(self.fav_only_cb)
+        open_btn = QPushButton("📂 Открыть папку")
+        open_btn.clicked.connect(lambda: IS_WINDOWS and os.startfile(str(GALLERY_DIR)))
+        top.addWidget(open_btn)
+        lay.addLayout(top)
+
+        hint = QLabel("Двойной щелчок — поставить на рабочий стол. Правая кнопка — меню.")
+        hint.setObjectName("hint")
+        lay.addWidget(hint)
+
+        self.gallery_list = QListWidget()
+        self.gallery_list.setViewMode(QListWidget.IconMode)
+        self.gallery_list.setIconSize(QSize(240, 135))
+        self.gallery_list.setGridSize(QSize(262, 175))
+        self.gallery_list.setResizeMode(QListWidget.Adjust)
+        self.gallery_list.setMovement(QListWidget.Static)
+        self.gallery_list.setSpacing(6)
+        self.gallery_list.setWordWrap(True)
+        self.gallery_list.itemDoubleClicked.connect(
+            lambda it: self.apply_wallpaper(it.data(Qt.UserRole)))
+        self.gallery_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.gallery_list.customContextMenuRequested.connect(self.gallery_menu)
+        lay.addWidget(self.gallery_list, 1)
+        return w
+
+    def refresh_gallery(self):
+        self.gallery_list.clear()
+        only_fav = self.fav_only_cb.isChecked()
+        shown = 0
+        for item in self.store.gallery:
+            if only_fav and not item.get("favorite"):
+                continue
+            thumb = GALLERY_DIR / item.get("thumb", item["file"])
+            if not thumb.exists():
+                thumb = GALLERY_DIR / item["file"]
+            caption = ("❤ " if item.get("favorite") else "") + item["prompt"][:40]
+            li = QListWidgetItem(QIcon(str(thumb)), caption)
+            li.setToolTip(f"{item['prompt']}\nСтиль: {item.get('style', '')}\n{item['created']}")
+            li.setData(Qt.UserRole, item)
+            self.gallery_list.addItem(li)
+            shown += 1
+        total = len(self.store.gallery)
+        favs = sum(1 for g in self.store.gallery if g.get("favorite"))
+        self.gallery_info.setText(f"Всего обоев: {total}   ❤ избранных: {favs}")
+
+    def gallery_menu(self, pos):
+        li = self.gallery_list.itemAt(pos)
+        if not li:
+            return
+        item = li.data(Qt.UserRole)
+        menu = QMenu(self)
+        a_set = menu.addAction("🖥 Поставить на рабочий стол")
+        a_fav = menu.addAction("💔 Убрать из избранного" if item.get("favorite") else "❤ В избранное")
+        a_again = menu.addAction("✨ Создать похожие (тот же запрос)")
+        menu.addSeparator()
+        a_del = menu.addAction("🗑 Удалить")
+        chosen = menu.exec(self.gallery_list.mapToGlobal(pos))
+        if chosen == a_set:
+            self.apply_wallpaper(item)
+        elif chosen == a_fav:
+            self.toggle_favorite(item)
+        elif chosen == a_again:
+            self.prompt_edit.setPlainText(item["prompt"])
+            for b in self.style_group.buttons():
+                b.setChecked(b.text() == item.get("style"))
+            self.tabs.setCurrentIndex(0)
+        elif chosen == a_del:
+            if QMessageBox.question(self, APP_NAME, "Удалить эти обои из галереи?") == QMessageBox.Yes:
+                self.store.remove_image(item)
+                self.refresh_gallery()
+
+    def toggle_favorite(self, item):
+        for g in self.store.gallery:
+            if g["file"] == item["file"]:
+                g["favorite"] = not g.get("favorite")
+                item["favorite"] = g["favorite"]
+        self.store.save_gallery()
+        self.refresh_gallery()
+
+    # ------------------------------------------------ вкладка «Карусель»
+    def build_carousel_tab(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(20, 20, 20, 20)
+        title = QLabel("Карусель — обои меняются сами")
+        title.setObjectName("title")
+        lay.addWidget(title)
+
+        form = QFormLayout()
+        form.setVerticalSpacing(12)
+
+        self.car_enabled = QCheckBox("Включить карусель")
+        self.car_enabled.setChecked(self.cfg["carousel_enabled"])
+        self.car_enabled.toggled.connect(self.on_carousel_toggle)
+        form.addRow(self.car_enabled)
+
+        every = QHBoxLayout()
+        self.car_value = QSpinBox()
+        self.car_value.setRange(1, 365)
+        self.car_value.setValue(int(self.cfg["interval_value"]))
+        self.car_value.valueChanged.connect(lambda v: self.set_cfg("interval_value", v, True))
+        self.car_unit = QComboBox()
+        self.car_unit.addItems(list(UNITS))
+        self.car_unit.setCurrentText(self.cfg["interval_unit"])
+        self.car_unit.currentTextChanged.connect(lambda v: self.set_cfg("interval_unit", v, True))
+        every.addWidget(self.car_value)
+        every.addWidget(self.car_unit)
+        every.addStretch()
+        form.addRow("Менять каждые:", every)
+
+        self.car_source = QComboBox()
+        for key, label in SOURCES.items():
+            self.car_source.addItem(label, key)
+        self.car_source.setCurrentIndex(list(SOURCES).index(self.cfg["source"]))
+        self.car_source.currentIndexChanged.connect(self.on_source_changed)
+        form.addRow("Откуда брать:", self.car_source)
+
+        self.car_order = QComboBox()
+        self.car_order.addItem("В случайном порядке", "random")
+        self.car_order.addItem("По очереди", "sequence")
+        self.car_order.setCurrentIndex(0 if self.cfg["order"] == "random" else 1)
+        self.car_order.currentIndexChanged.connect(
+            lambda i: self.set_cfg("order", self.car_order.itemData(i)))
+        form.addRow("Порядок:", self.car_order)
+
+        self.car_theme = QLineEdit(self.cfg["theme"])
+        self.car_theme.setPlaceholderText("Например: зимняя сказка, горы, уютный дом")
+        self.car_theme.textChanged.connect(lambda v: self.set_cfg("theme", v))
+        form.addRow("Тема для новых:", self.car_theme)
+
+        self.car_style = QComboBox()
+        self.car_style.addItems(list(STYLES))
+        self.car_style.setCurrentText(self.cfg["theme_style"])
+        self.car_style.currentTextChanged.connect(lambda v: self.set_cfg("theme_style", v))
+        form.addRow("Стиль для новых:", self.car_style)
+        lay.addLayout(form)
+
+        self.car_status = QLabel("")
+        self.car_status.setStyleSheet("background:#1f1c2c; border-radius:10px; padding:14px;")
+        self.car_status.setWordWrap(True)
+        lay.addWidget(self.car_status)
+
+        now_btn = QPushButton("⏭ Сменить обои сейчас")
+        now_btn.clicked.connect(lambda: self.carousel_change(manual=True))
+        lay.addWidget(now_btn, 0, Qt.AlignLeft)
+
+        hint = QLabel("Чтобы карусель работала, DreamDesk должен быть запущен — он тихо "
+                      "живёт значком возле часов. Включите автозапуск в настройках. "
+                      "Если компьютер был выключен в момент смены, обои сменятся сразу после включения.")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+        lay.addStretch()
+        self.on_source_changed(self.car_source.currentIndex(), save=False)
+        return w
+
+    def on_source_changed(self, index, save=True):
+        source = self.car_source.itemData(index)
+        if save:
+            self.set_cfg("source", source)
+        uses_theme = source in ("generate", "mixed")
+        self.car_theme.setEnabled(uses_theme)
+        self.car_style.setEnabled(uses_theme)
+        self.car_order.setEnabled(not uses_theme)
+
+    def on_carousel_toggle(self, enabled):
+        self.cfg["carousel_enabled"] = enabled
+        if enabled and not self.cfg.get("last_change"):
+            self.cfg["last_change"] = datetime.now().isoformat(timespec="seconds")
+        self.store.save_config()
+        self.update_carousel_status()
+        self.tray_pause.setText("⏸ Пауза карусели" if enabled else "▶ Включить карусель")
+
+    def interval(self):
+        return timedelta(hours=int(self.cfg["interval_value"]) * UNITS.get(self.cfg["interval_unit"], 24))
+
+    def next_change(self):
+        last = self.cfg.get("last_change")
+        if not last:
+            return datetime.now()
+        try:
+            return datetime.fromisoformat(last) + self.interval()
+        except ValueError:
+            return datetime.now()
+
+    def update_carousel_status(self):
+        if not self.cfg["carousel_enabled"]:
+            self.car_status.setText("Карусель выключена.")
+            return
+        nxt = self.next_change()
+        self.car_status.setText(
+            f"Карусель включена ✅\nСледующая смена обоев: {nxt.strftime('%d.%m.%Y в %H:%M')}")
+
+    def carousel_tick(self):
+        if self.cfg["carousel_enabled"] and datetime.now() >= self.next_change():
+            self.carousel_change()
+
+    def carousel_change(self, manual=False):
+        source = self.cfg["source"]
+        if source in ("generate", "mixed"):
+            theme = self.cfg["theme"].strip()
+            if not theme:
+                if source == "mixed" and self.change_from_gallery(any_image=True):
+                    return
+                self.car_status.setText("Укажите тему для новых обоев.")
+                return
+            self.mark_changed()
+            self.start_generation(theme, self.cfg["theme_style"], from_carousel=True)
+            return
+        if not self.change_from_gallery():
+            msg = ("В избранном пока пусто — отметьте ❤ понравившиеся обои."
+                   if source == "favorites" else "В галерее пока нет обоев — создайте первые.")
+            if manual:
+                self.car_status.setText(msg)
+
+    def change_from_gallery(self, any_image=False):
+        pool = self.store.gallery
+        if self.cfg["source"] == "favorites" and not any_image:
+            pool = [g for g in pool if g.get("favorite")]
+        if not pool:
+            return False
+        if self.cfg["order"] == "sequence":
+            ordered = list(reversed(pool))  # от старых к новым
+            idx = int(self.cfg.get("seq_index", 0)) % len(ordered)
+            item = ordered[idx]
+            self.cfg["seq_index"] = idx + 1
+        else:
+            current = self.cfg.get("current_file")
+            choices = [g for g in pool if g["file"] != current] or pool
+            item = random.choice(choices)
+        self.apply_wallpaper(item, from_carousel=True)
+        return True
+
+    def mark_changed(self):
+        self.cfg["last_change"] = datetime.now().isoformat(timespec="seconds")
+        self.store.save_config()
+        self.update_carousel_status()
+
+    # ------------------------------------------------ вкладка «Настройки»
+    def build_settings_tab(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(20, 20, 20, 20)
+        title = QLabel("Настройки")
+        title.setObjectName("title")
+        lay.addWidget(title)
+
+        form = QFormLayout()
+        form.setVerticalSpacing(12)
+        self.runware_edit = QLineEdit(self.cfg["runware_key"])
+        self.runware_edit.setEchoMode(QLineEdit.Password)
+        self.runware_edit.setPlaceholderText("Обязательно — ключ с сайта runware.ai")
+        form.addRow("Ключ Runware:", self.runware_edit)
+
+        self.model_edit = QLineEdit(self.cfg["runware_model"])
+        form.addRow("Модель Runware:", self.model_edit)
+        model_hint = QLabel("runware:100@1 — быстрая и дешёвая (FLUX schnell). "
+                            "runware:101@1 — качественнее, но дороже (FLUX dev).")
+        model_hint.setObjectName("hint")
+        model_hint.setWordWrap(True)
+        form.addRow("", model_hint)
+
+        self.claude_edit = QLineEdit(self.cfg["claude_key"])
+        self.claude_edit.setEchoMode(QLineEdit.Password)
+        self.claude_edit.setPlaceholderText("Необязательно — для перевода и улучшения запросов")
+        form.addRow("Ключ Claude:", self.claude_edit)
+
+        self.autostart_cb = QCheckBox("Запускать DreamDesk вместе с Windows (нужно для карусели)")
+        self.autostart_cb.setChecked(self.cfg["autostart"])
+        form.addRow(self.autostart_cb)
+        lay.addLayout(form)
+
+        save_btn = QPushButton("💾 Сохранить настройки")
+        save_btn.clicked.connect(self.save_settings)
+        lay.addWidget(save_btn, 0, Qt.AlignLeft)
+
+        self.settings_status = QLabel("")
+        self.settings_status.setObjectName("hint")
+        lay.addWidget(self.settings_status)
+
+        about = QLabel(f"{APP_NAME} {APP_VERSION}\nОбои и настройки хранятся здесь:\n{DATA_DIR}")
+        about.setObjectName("hint")
+        about.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lay.addStretch()
+        lay.addWidget(about)
+        return w
+
+    def save_settings(self):
+        self.cfg["runware_key"] = self.runware_edit.text().strip()
+        self.cfg["claude_key"] = self.claude_edit.text().strip()
+        self.cfg["runware_model"] = self.model_edit.text().strip() or "runware:100@1"
+        self.cfg["autostart"] = self.autostart_cb.isChecked()
+        try:
+            set_autostart(self.cfg["autostart"])
+        except Exception as e:
+            self.settings_status.setText(f"Не удалось настроить автозапуск: {e}")
+            return
+        self.store.save_config()
+        self.settings_status.setText("Сохранено ✅")
+
+    # ------------------------------------------------ общее
+    def set_cfg(self, key, value, refresh_status=False):
+        self.cfg[key] = value
+        self.store.save_config()
+        if refresh_status:
+            self.update_carousel_status()
+
+    def apply_wallpaper(self, item, from_carousel=False):
+        path = GALLERY_DIR / item["file"]
+        if not path.exists():
+            self.status_label.setText("Файл не найден.")
+            return
+        set_wallpaper(path)
+        self.cfg["current_file"] = item["file"]
+        if from_carousel:
+            self.mark_changed()
+        else:
+            self.store.save_config()
+
+    def build_tray(self):
+        self.tray = QSystemTrayIcon(make_app_icon(), self)
+        self.tray.setToolTip(APP_NAME)
+        menu = QMenu()
+        a_open = QAction("Открыть DreamDesk", self)
+        a_open.triggered.connect(self.show_window)
+        a_next = QAction("⏭ Следующие обои", self)
+        a_next.triggered.connect(lambda: self.carousel_change(manual=True))
+        self.tray_pause = QAction(
+            "⏸ Пауза карусели" if self.cfg["carousel_enabled"] else "▶ Включить карусель", self)
+        self.tray_pause.triggered.connect(
+            lambda: self.car_enabled.setChecked(not self.car_enabled.isChecked()))
+        a_quit = QAction("Выход", self)
+        a_quit.triggered.connect(self.quit_app)
+        for a in (a_open, a_next, self.tray_pause):
+            menu.addAction(a)
+        menu.addSeparator()
+        menu.addAction(a_quit)
+        self.tray_menu = menu
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(
+            lambda reason: reason == QSystemTrayIcon.DoubleClick and self.show_window())
+        self.tray.show()
+
+    def show_window(self):
+        self.show()
+        self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        self.raise_()
+        self.activateWindow()
+
+    def closeEvent(self, event):
+        event.ignore()
+        self.hide()
+        if not self.cfg.get("tray_hint_shown"):
+            self.tray.showMessage(APP_NAME, "DreamDesk продолжает работать здесь, возле часов. "
+                                  "Выход — через правую кнопку на значке.",
+                                  QSystemTrayIcon.Information, 5000)
+            self.set_cfg("tray_hint_shown", True)
+
+    def quit_app(self):
+        self.tray.hide()
+        QApplication.quit()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setQuitOnLastWindowClosed(False)
+    app.setStyleSheet(STYLE_SHEET)
+
+    # только одна копия программы
+    socket = QLocalSocket()
+    socket.connectToServer(APP_NAME + "_instance")
+    if socket.waitForConnected(300):
+        socket.write(b"show")
+        socket.flush()
+        socket.waitForBytesWritten(300)
+        return 0
+    QLocalServer.removeServer(APP_NAME + "_instance")
+    server = QLocalServer()
+    server.listen(APP_NAME + "_instance")
+
+    if IS_WINDOWS:
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Iganic.DreamDesk")
+        except Exception:
+            pass
+
+    store = Store()
+    window = MainWindow(store, start_hidden="--tray" in sys.argv)
+    server.newConnection.connect(lambda: (server.nextPendingConnection(), window.show_window()))
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
