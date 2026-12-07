@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
                                QTextEdit, QVBoxLayout, QWidget)
 
 APP_NAME = "DreamDesk"
-APP_VERSION = "0.9.5"
+APP_VERSION = "0.9.6"
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
 GALLERY_DIR = DATA_DIR / "gallery"
@@ -1656,6 +1656,7 @@ class MainWindow(QMainWindow):
         a_fav = menu.addAction("💔 Убрать из избранного" if item.get("favorite") else "❤ В избранное")
         a_edit = menu.addAction("✏ Доработать эту картинку…")
         a_zoom = menu.addAction("🔍 Отдалить (дорисовать края)…")
+        a_frame = menu.addAction("🔲 Рамка для этой картинки…")
         a_again = None
         if item.get("source") != "own":
             a_again = menu.addAction("✨ Создать похожие (тот же запрос)")
@@ -1672,6 +1673,8 @@ class MainWindow(QMainWindow):
             for b in self.style_group.buttons():
                 b.setChecked(b.text() == item.get("style"))
             self.tabs.setCurrentIndex(0)
+        elif chosen == a_frame:
+            self.frame_for(item)
         elif chosen == a_zoom:
             self.start_outpaint(item)
         elif chosen == a_edit:
@@ -2238,6 +2241,16 @@ class MainWindow(QMainWindow):
         form.addRow(self.fr_line)
         lay.addLayout(form)
 
+        pick_row = QHBoxLayout()
+        self.fr_pic_label = QLabel("")
+        self.fr_pic_label.setObjectName("hint")
+        pick_btn = QPushButton("🖼 Выбрать другую картинку…")
+        pick_btn.clicked.connect(self.pick_frame_picture)
+        pick_row.addWidget(pick_btn)
+        pick_row.addWidget(self.fr_pic_label, 1)
+        lay.addLayout(pick_row)
+        self.fr_file = None  # какая картинка в предпросмотре (по умолчанию — текущие обои)
+
         self.fr_preview = QLabel("Здесь будет предпросмотр текущих обоев с рамкой")
         self.fr_preview.setAlignment(Qt.AlignCenter)
         self.fr_preview.setMinimumHeight(260)
@@ -2279,9 +2292,49 @@ class MainWindow(QMainWindow):
         self.store.save_config()
         self.fr_timer.start(150)
 
+    def frame_item(self):
+        name = self.fr_file or self.cfg.get("current_file")
+        return next((g for g in self.store.gallery if g["file"] == name), None)
+
+    def pick_frame_picture(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Какую картинку взять?")
+        dlg.resize(820, 560)
+        lay = QVBoxLayout(dlg)
+        lst = QListWidget()
+        lst.setViewMode(QListWidget.IconMode)
+        lst.setIconSize(QSize(240, 135))
+        lst.setGridSize(QSize(262, 175))
+        lst.setResizeMode(QListWidget.Adjust)
+        lst.setMovement(QListWidget.Static)
+        for item in self.store.gallery:
+            thumb = GALLERY_DIR / item.get("thumb", item["file"])
+            li = QListWidgetItem(QIcon(str(thumb)), item["prompt"][:40])
+            li.setData(Qt.UserRole, item)
+            lst.addItem(li)
+        lst.itemDoubleClicked.connect(lambda _: dlg.accept())
+        lay.addWidget(lst, 1)
+        ok = QPushButton("Выбрать")
+        ok.setObjectName("primary")
+        ok.clicked.connect(dlg.accept)
+        lay.addWidget(ok)
+        if dlg.exec() and lst.currentItem():
+            self.frame_for(lst.currentItem().data(Qt.UserRole))
+
+    def frame_for(self, item):
+        """Открыть вкладку «Рамка» с этой картинкой."""
+        self.fr_file = item["file"]
+        self.tabs.setCurrentIndex(3)
+        self.update_frame_preview()
+
     def update_frame_preview(self):
-        current = self.cfg.get("current_file")
+        item = self.frame_item()
+        current = item["file"] if item else None
         path = GALLERY_DIR / current if current else None
+        if item:
+            on_desk = current == self.cfg.get("current_file")
+            self.fr_pic_label.setText(("Сейчас на рабочем столе: " if on_desk else "Выбрана: ")
+                                      + item["prompt"][:50])
         if not path or not path.exists():
             self.fr_preview.setText("Сначала поставьте какие-нибудь обои из галереи — тут появится предпросмотр.")
             return
@@ -2323,8 +2376,7 @@ class MainWindow(QMainWindow):
             self.fr_enabled.setChecked(True)
 
     def apply_frame_now(self):
-        current = self.cfg.get("current_file")
-        item = next((g for g in self.store.gallery if g["file"] == current), None)
+        item = self.frame_item()
         if not item:
             QMessageBox.information(self, APP_NAME, "Сначала поставьте обои из галереи.")
             return
