@@ -14,20 +14,20 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import requests
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (QAction, QColor, QFont, QIcon, QLinearGradient,
                            QPainter, QPixmap)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
-                               QComboBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
+                               QColorDialog, QComboBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem,
                                QMainWindow, QMenu, QMessageBox, QPushButton,
-                               QSpinBox, QSystemTrayIcon, QTabWidget,
+                               QSlider, QSpinBox, QSystemTrayIcon, QTabWidget,
                                QTextEdit, QVBoxLayout, QWidget)
 
 APP_NAME = "DreamDesk"
-APP_VERSION = "0.8.1"
+APP_VERSION = "0.9"
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
 GALLERY_DIR = DATA_DIR / "gallery"
@@ -79,6 +79,12 @@ DEFAULT_CONFIG = {
     "stt_mode": "local",
     "whisper_size": "small",
     "mic_name": "",
+    "frame_enabled": False,
+    "frame_color": "#6fa8dc",
+    "frame_width": 140,
+    "frame_opacity": 45,
+    "frame_blur": True,
+    "frame_line": True,
     "speech_lang": "",
     "runware_model": "runware:101@1",
     "config_version": 2,
@@ -414,6 +420,118 @@ def search_models(query, key):
     if items and isinstance(items[0], dict) and "results" in items[0]:
         items = items[0]["results"]
     return [m for m in items if isinstance(m, dict) and m.get("air")]
+
+
+# ---------------------------------------------------------------- рамка под значками
+FRAME_COLORS = {"Голубой": "#6fa8dc", "Серый": "#8a8f99", "Тёмный": "#1c1f26",
+                "Белый": "#ffffff", "Фиолетовый": "#8e6cff"}
+
+
+def apply_frame(img, cfg):
+    """Полупрозрачная рамка по краям экрана, чтобы значки хорошо читались."""
+    img = img.convert("RGB")
+    w, h = img.size
+    t = max(20, int(cfg.get("frame_width", 140) * w / 1920))
+    radius = int(t * 0.6)
+    band = Image.new("L", (w, h), 255)
+    ImageDraw.Draw(band).rounded_rectangle((t, t, w - t, h - t), radius=radius, fill=0)
+    result = img
+    if cfg.get("frame_blur", True):
+        blurred = img.filter(ImageFilter.GaussianBlur(max(6, t // 8)))
+        result = Image.composite(blurred, img, band)
+    color = cfg.get("frame_color", "#6fa8dc").lstrip("#")
+    rgb = tuple(int(color[i:i + 2], 16) for i in (0, 2, 4))
+    alpha = int(255 * cfg.get("frame_opacity", 45) / 100)
+    layer = Image.new("RGBA", (w, h), rgb + (0,))
+    layer.putalpha(band.point(lambda v: alpha if v else 0))
+    result = Image.alpha_composite(result.convert("RGBA"), layer)
+    if cfg.get("frame_line", True):
+        line = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        ImageDraw.Draw(line).rounded_rectangle((t, t, w - t, h - t), radius=radius,
+                                               outline=(255, 255, 255, 110), width=max(2, w // 900))
+        result = Image.alpha_composite(result, line)
+    return result.convert("RGB")
+
+
+# ---------------------------------------------------------------- «отдалить»
+ZOOM_LEVELS = {"Немного (75%)": 0.75, "Средне (60%)": 0.60, "Сильно (45%)": 0.45}
+
+
+def make_outpaint_canvas(src, screen, scale):
+    """Картинка уменьшается и ставится в центр, вокруг — размытая подложка."""
+    sw, sh = screen
+    with Image.open(src) as im:
+        im = im.convert("RGB")
+        backdrop = ImageOps.fit(im, (sw, sh), Image.LANCZOS).filter(ImageFilter.GaussianBlur(40))
+        small = ImageOps.fit(im, (int(sw * scale), int(sh * scale)), Image.LANCZOS)
+    box = ((sw - small.width) // 2, (sh - small.height) // 2)
+    canvas = backdrop.copy()
+    canvas.paste(small, box)
+    return canvas, small, box
+
+
+def paste_back(result, small, box):
+    """Возвращает исходную картинку в центр пиксель в пиксель, с мягким краем."""
+    feather = max(8, int(min(small.size) * 0.05))
+    mask = Image.new("L", small.size, 0)
+    ImageDraw.Draw(mask).rectangle((feather, feather, small.width - feather, small.height - feather), fill=255)
+    mask = mask.filter(ImageFilter.GaussianBlur(feather / 2))
+    out = result.copy()
+    out.paste(small, box, mask)
+    return out
+
+
+OUTPAINT_PROMPT = (
+    "The central part of this image is a sharp photo; around it is a blurry placeholder border. "
+    "Replace the blurry border with a detailed, sharp, photorealistic continuation of the same scene, "
+    "so the whole picture looks like one seamless wide-angle photograph taken from further away. "
+    "Keep the central photo exactly as it is: same people, faces, car, colors and lighting. "
+    "No frames, no borders, no text.")
+
+
+class OutpaintWorker(QThread):
+    done = Signal(dict)
+    failed = Signal(str)
+    progress = Signal(str)
+
+    def __init__(self, item, scale, extra, cfg, screen):
+        super().__init__()
+        self.item, self.scale, self.extra = item, scale, extra
+        self.cfg, self.screen = dict(cfg), screen
+
+    def run(self):
+        try:
+            src = GALLERY_DIR / self.item["file"]
+            sw, sh = self.screen
+            canvas, small, box = make_outpaint_canvas(src, self.screen, self.scale)
+            tmp = DATA_DIR / "outpaint_canvas.jpg"
+            canvas.save(tmp, quality=92)
+            self.progress.emit("Загружаю картинку…")
+            ref = upload_reference(tmp, self.cfg["runware_key"])
+            prompt = OUTPAINT_PROMPT + (f" Around the photo add: {self.extra}." if self.extra else "")
+            gw, gh = generation_size(sw, sh)
+            self.progress.emit("Дорисовываю края… (обычно 20–60 секунд)")
+            raw, cost, size_used = generate_image(prompt, gw, gh, self.cfg, [ref])
+            import io
+            with Image.open(io.BytesIO(raw)) as im:
+                result = ImageOps.fit(im.convert("RGB"), (sw, sh), Image.LANCZOS)
+            final = paste_back(result, small, box)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            name = f"zoom_{stamp}_{uuid.uuid4().hex[:6]}"
+            final.save(GALLERY_DIR / f"{name}.jpg", quality=95)
+            thumb = final.copy()
+            thumb.thumbnail((360, 360))
+            thumb.save(GALLERY_DIR / f"{name}_thumb.jpg", quality=85)
+            self.done.emit({
+                "file": f"{name}.jpg", "thumb": f"{name}_thumb.jpg",
+                "prompt": "Отдалено: " + self.item.get("prompt", "")[:60],
+                "style": "Отдалить", "source": "outpaint",
+                "model": self.cfg.get("runware_model"), "cost": cost, "size_used": size_used,
+                "created": datetime.now().isoformat(timespec="seconds"), "favorite": False,
+            })
+        except Exception as e:
+            log(f"Ошибка «Отдалить»: {e}")
+            self.failed.emit(str(e))
 
 
 class GenerateWorker(QThread):
@@ -818,7 +936,11 @@ class MainWindow(QMainWindow):
         tabs.addTab(self.build_create_tab(), "✨ Создать")
         tabs.addTab(self.build_gallery_tab(), "🖼 Галерея")
         tabs.addTab(self.build_carousel_tab(), "🔄 Карусель")
-        tabs.addTab(self.build_settings_tab(), "⚙ Настройки")
+        tabs.addTab(self.build_frame_tab(), "🔲 Рамка")
+        self.settings_page = self.build_settings_tab()
+        tabs.addTab(self.settings_page, "⚙ Настройки")
+        tabs.currentChanged.connect(lambda i: tabs.widget(i) is not self.settings_page
+                                    and i == 3 and self.update_frame_preview())
         self.tabs = tabs
         self.setCentralWidget(tabs)
 
@@ -832,7 +954,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(5000, self.carousel_tick)  # догоняем пропущенную смену
 
         if not self.cfg["runware_key"]:
-            self.tabs.setCurrentIndex(3)
+            self.tabs.setCurrentWidget(self.settings_page)
         if not start_hidden:
             self.show()
 
@@ -1003,7 +1125,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, APP_NAME,
                                     "Выбрано распознавание через ElevenLabs, но ключ не указан.\n"
                                     "Вставьте ключ или выберите «На компьютере» во вкладке «Настройки».")
-            self.tabs.setCurrentIndex(3)
+            self.tabs.setCurrentWidget(self.settings_page)
             return
         try:
             self.recorder.start(self.cfg.get("mic_name", ""))
@@ -1197,7 +1319,7 @@ class MainWindow(QMainWindow):
             return
         if not self.cfg.get("runware_key"):
             QMessageBox.warning(self, APP_NAME, "Сначала вставьте ключ Runware во вкладке «Настройки».")
-            self.tabs.setCurrentIndex(3)
+            self.tabs.setCurrentWidget(self.settings_page)
             return
         if (has_cyrillic(text) and not self.cfg.get("claude_key")
                 and not understands_any_language(self.cfg.get("runware_model"))):
@@ -1225,6 +1347,50 @@ class MainWindow(QMainWindow):
         self.worker.failed.connect(self.on_failed)
         self.worker.start()
         return True
+
+    def start_outpaint(self, item):
+        if self.worker and self.worker.isRunning():
+            QMessageBox.information(self, APP_NAME, "Подождите, пока закончится текущая генерация.")
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Отдалить картинку")
+        lay = QVBoxLayout(dlg)
+        info = QLabel("Картинка уменьшится и встанет точно в центр, а нейросеть дорисует края.\n"
+                      "Центр (лица, машина) останется точно таким же, как был.")
+        info.setWordWrap(True)
+        lay.addWidget(info)
+        form = QFormLayout()
+        zoom = QComboBox()
+        for label, value in ZOOM_LEVELS.items():
+            zoom.addItem(label, value)
+        zoom.setCurrentIndex(1)
+        form.addRow("Насколько отдалить:", zoom)
+        extra = QLineEdit()
+        extra.setPlaceholderText("Необязательно: что дорисовать вокруг, например «дорогу, лес и небо»")
+        form.addRow("По краям:", extra)
+        lay.addLayout(form)
+        go = QPushButton("🔍 Отдалить")
+        go.setObjectName("primary")
+        go.clicked.connect(dlg.accept)
+        lay.addWidget(go)
+        dlg.resize(560, 200)
+        if not dlg.exec():
+            return
+        if not self.cfg.get("runware_key"):
+            QMessageBox.warning(self, APP_NAME, "Сначала вставьте ключ Runware во вкладке «Настройки».")
+            return
+        if not understands_any_language(self.cfg.get("runware_model")):
+            self.select_model(PHOTO_MODEL)
+        self.tabs.setCurrentIndex(0)
+        self.carousel_job = False
+        self.create_btn.setEnabled(False)
+        self.busy_step = 0
+        self.busy_timer.start(400)
+        self.worker = OutpaintWorker(item, zoom.currentData(), extra.text().strip(), self.cfg, screen_size())
+        self.worker.progress.connect(self.status_label.setText)
+        self.worker.done.connect(self.on_generated)
+        self.worker.failed.connect(self.on_failed)
+        self.worker.start()
 
     def stop_busy(self):
         self.busy_timer.stop()
@@ -1366,6 +1532,7 @@ class MainWindow(QMainWindow):
         a_set = menu.addAction("🖥 Поставить на рабочий стол")
         a_fav = menu.addAction("💔 Убрать из избранного" if item.get("favorite") else "❤ В избранное")
         a_edit = menu.addAction("✏ Доработать эту картинку…")
+        a_zoom = menu.addAction("🔍 Отдалить (дорисовать края)…")
         a_again = None
         if item.get("source") != "own":
             a_again = menu.addAction("✨ Создать похожие (тот же запрос)")
@@ -1382,6 +1549,8 @@ class MainWindow(QMainWindow):
             for b in self.style_group.buttons():
                 b.setChecked(b.text() == item.get("style"))
             self.tabs.setCurrentIndex(0)
+        elif chosen == a_zoom:
+            self.start_outpaint(item)
         elif chosen == a_edit:
             self.edit_from_gallery(item)
         elif chosen == a_export:
@@ -1845,12 +2014,150 @@ class MainWindow(QMainWindow):
         if not path.exists():
             self.status_label.setText("Файл не найден.")
             return
-        set_wallpaper(path)
+        set_wallpaper(self.framed_path(path))
         self.cfg["current_file"] = item["file"]
         if from_carousel:
             self.mark_changed()
         else:
             self.store.save_config()
+
+    def framed_path(self, path):
+        """Если включена рамка — готовит копию обоев с рамкой (оригинал не трогаем)."""
+        if not self.cfg.get("frame_enabled"):
+            return path
+        try:
+            with Image.open(path) as im:
+                framed = apply_frame(ImageOps.fit(im.convert("RGB"), screen_size(), Image.LANCZOS), self.cfg)
+            # чередуем два имени, чтобы Windows точно обновил картинку
+            n = 1 - int(self.cfg.get("frame_slot", 0))
+            self.cfg["frame_slot"] = n
+            target = DATA_DIR / f"wallpaper_framed_{n}.jpg"
+            framed.save(target, quality=95)
+            return target
+        except Exception as e:
+            log(f"Рамка не наложилась: {e}")
+            return path
+
+    # ------------------------------------------------ вкладка «Рамка»
+    def build_frame_tab(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(20, 20, 20, 20)
+        title = QLabel("Рамка под значками рабочего стола")
+        title.setObjectName("title")
+        lay.addWidget(title)
+        hint = QLabel("Полупрозрачная полоса по краям экрана — там, где стоят папки и ярлыки. "
+                      "Подписи значков на ней читаются лучше. Сами обои в галерее не меняются.")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        form = QFormLayout()
+        form.setVerticalSpacing(12)
+        self.fr_enabled = QCheckBox("Включить рамку")
+        self.fr_enabled.setChecked(self.cfg.get("frame_enabled", False))
+        form.addRow(self.fr_enabled)
+
+        colors = QHBoxLayout()
+        self.fr_color_group = QButtonGroup(self)
+        for name, code in FRAME_COLORS.items():
+            b = QPushButton(name)
+            b.setCheckable(True)
+            b.setProperty("code", code)
+            b.setChecked(code.lower() == self.cfg.get("frame_color", "").lower())
+            self.fr_color_group.addButton(b)
+            colors.addWidget(b)
+        other = QPushButton("🎨 Свой цвет…")
+        other.clicked.connect(self.pick_frame_color)
+        colors.addWidget(other)
+        colors.addStretch()
+        form.addRow("Цвет:", colors)
+
+        def slider(lo, hi, value):
+            sl = QSlider(Qt.Horizontal)
+            sl.setRange(lo, hi)
+            sl.setValue(int(value))
+            return sl
+        self.fr_width = slider(40, 320, self.cfg.get("frame_width", 140))
+        form.addRow("Ширина:", self.fr_width)
+        self.fr_opacity = slider(10, 90, self.cfg.get("frame_opacity", 45))
+        form.addRow("Прозрачность:", self.fr_opacity)
+        self.fr_blur = QCheckBox("Размыть картинку под рамкой (эффект матового стекла)")
+        self.fr_blur.setChecked(self.cfg.get("frame_blur", True))
+        form.addRow(self.fr_blur)
+        self.fr_line = QCheckBox("Тонкая светлая линия по краю рамки")
+        self.fr_line.setChecked(self.cfg.get("frame_line", True))
+        form.addRow(self.fr_line)
+        lay.addLayout(form)
+
+        self.fr_preview = QLabel("Здесь будет предпросмотр текущих обоев с рамкой")
+        self.fr_preview.setAlignment(Qt.AlignCenter)
+        self.fr_preview.setMinimumHeight(260)
+        self.fr_preview.setStyleSheet("background:#1a1725; border-radius:12px; color:#5f5a78;")
+        lay.addWidget(self.fr_preview, 1)
+
+        apply_btn = QPushButton("✅ Применить к рабочему столу")
+        apply_btn.setObjectName("primary")
+        apply_btn.clicked.connect(self.apply_frame_now)
+        lay.addWidget(apply_btn)
+
+        self.fr_timer = QTimer(self)
+        self.fr_timer.setSingleShot(True)
+        self.fr_timer.timeout.connect(self.update_frame_preview)
+        for sig in (self.fr_enabled.toggled, self.fr_blur.toggled, self.fr_line.toggled,
+                    self.fr_width.valueChanged, self.fr_opacity.valueChanged,
+                    self.fr_color_group.buttonClicked):
+            sig.connect(lambda *_: self.on_frame_changed())
+        return w
+
+    def pick_frame_color(self):
+        color = QColorDialog.getColor(QColor(self.cfg.get("frame_color", "#6fa8dc")), self, "Цвет рамки")
+        if color.isValid():
+            for b in self.fr_color_group.buttons():
+                b.setChecked(False)
+            self.cfg["frame_color"] = color.name()
+            self.on_frame_changed()
+
+    def on_frame_changed(self):
+        b = self.fr_color_group.checkedButton()
+        if b is not None:
+            self.cfg["frame_color"] = b.property("code")
+        self.cfg["frame_enabled"] = self.fr_enabled.isChecked()
+        self.cfg["frame_width"] = self.fr_width.value()
+        self.cfg["frame_opacity"] = self.fr_opacity.value()
+        self.cfg["frame_blur"] = self.fr_blur.isChecked()
+        self.cfg["frame_line"] = self.fr_line.isChecked()
+        self.store.save_config()
+        self.fr_timer.start(150)
+
+    def update_frame_preview(self):
+        current = self.cfg.get("current_file")
+        path = GALLERY_DIR / current if current else None
+        if not path or not path.exists():
+            self.fr_preview.setText("Сначала поставьте какие-нибудь обои из галереи — тут появится предпросмотр.")
+            return
+        sw, sh = screen_size()
+        with Image.open(path) as im:
+            img = ImageOps.fit(im.convert("RGB"), (sw, sh), Image.LANCZOS)
+        if self.cfg.get("frame_enabled"):
+            img = apply_frame(img, self.cfg)
+        img.thumbnail((900, 500))
+        import io
+        buf = io.BytesIO()
+        img.save(buf, "PNG")
+        pm = QPixmap()
+        pm.loadFromData(buf.getvalue())
+        self.fr_preview.setPixmap(pm.scaled(self.fr_preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def apply_frame_now(self):
+        current = self.cfg.get("current_file")
+        item = next((g for g in self.store.gallery if g["file"] == current), None)
+        if not item:
+            QMessageBox.information(self, APP_NAME, "Сначала поставьте обои из галереи.")
+            return
+        self.apply_wallpaper(item)
+        QMessageBox.information(self, APP_NAME, "Готово ✅" if self.cfg.get("frame_enabled")
+                                else "Рамка выключена — обои поставлены без неё.")
 
     def build_tray(self):
         self.tray = QSystemTrayIcon(make_app_icon(), self)
