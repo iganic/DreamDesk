@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
                                QTextEdit, QVBoxLayout, QWidget)
 
 APP_NAME = "DreamDesk"
-APP_VERSION = "0.1"
+APP_VERSION = "0.2"
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
 GALLERY_DIR = DATA_DIR / "gallery"
@@ -53,6 +53,11 @@ STYLES = {
 }
 WALLPAPER_SUFFIX = "desktop wallpaper, wide composition, no text, no watermark, no letters"
 
+QUALITY = {
+    "runware:101@1": "Высокое качество (FLUX dev) — рекомендую",
+    "runware:100@1": "Быстро и дёшево (FLUX schnell)",
+}
+
 UNITS = {"часов": 1, "дней": 24, "недель": 24 * 7}
 SOURCES = {
     "gallery": "Из галереи (без интернета)",
@@ -64,7 +69,8 @@ SOURCES = {
 DEFAULT_CONFIG = {
     "runware_key": "",
     "claude_key": "",
-    "runware_model": "runware:100@1",
+    "runware_model": "runware:101@1",
+    "config_version": 2,
     "claude_model": "claude-haiku-5-5",
     "auto_set": True,
     "autostart": False,
@@ -104,7 +110,11 @@ class Store:
     def __init__(self):
         GALLERY_DIR.mkdir(parents=True, exist_ok=True)
         self.config = dict(DEFAULT_CONFIG)
-        self.config.update(load_json(CONFIG_FILE, {}))
+        saved = load_json(CONFIG_FILE, {})
+        self.config.update(saved)
+        if saved and saved.get("config_version", 1) < 2:
+            self.config["runware_model"] = "runware:101@1"  # лучше качество по умолчанию
+            self.config["config_version"] = 2
         self.gallery = load_json(GALLERY_FILE, [])
         # убираем записи, у которых пропал файл
         self.gallery = [g for g in self.gallery if (GALLERY_DIR / g["file"]).exists()]
@@ -185,17 +195,14 @@ def screen_size():
     return max(w, 640), max(h, 480)
 
 
-def generation_size(sw, sh):
-    """Размер для нейросети: кратно 64, не больше 2048, пропорции экрана."""
+def generation_size(sw, sh, area=1_150_000):
+    """Размер для нейросети: около 1 мегапикселя (на нём FLUX рисует лучше всего),
+    пропорции экрана, кратно 64. Потом картинка подгоняется под экран."""
     def r64(v):
-        return max(128, min(2048, int(round(v / 64.0)) * 64))
-    if sw >= sh:
-        w = r64(min(sw, 2048))
-        h = r64(w * sh / sw)
-    else:
-        h = r64(min(sh, 2048))
-        w = r64(h * sw / sh)
-    return w, h
+        return max(256, min(2048, int(round(v / 64.0)) * 64))
+    ratio = sw / sh
+    h = (area / ratio) ** 0.5
+    return r64(h * ratio), r64(h)
 
 
 IMAGE_FILTER = "Картинки (*.jpg *.jpeg *.png *.bmp *.webp *.gif *.tif *.tiff)"
@@ -327,6 +334,7 @@ class GenerateWorker(QThread):
                 prompt = improve_prompt(self.text, self.cfg)
             parts = [prompt, STYLES.get(self.style, ""), WALLPAPER_SUFFIX]
             full = ", ".join(p for p in parts if p)
+            self.final_prompt = prompt
             sw, sh = self.screen
             gw, gh = generation_size(sw, sh)
             self.progress.emit("Рисую обои… (обычно 10–40 секунд)")
@@ -348,6 +356,7 @@ class GenerateWorker(QThread):
                 "file": f"{name}.jpg",
                 "thumb": f"{name}_thumb.jpg",
                 "prompt": self.text,
+                "final_prompt": self.final_prompt,
                 "style": self.style,
                 "created": datetime.now().isoformat(timespec="seconds"),
                 "favorite": False,
@@ -475,6 +484,8 @@ class MainWindow(QMainWindow):
         self.create_btn = QPushButton("Создать обои")
         self.create_btn.setObjectName("primary")
         self.create_btn.clicked.connect(self.on_create)
+        self.busy_timer = QTimer(self)
+        self.busy_timer.timeout.connect(self.busy_tick)
         lay.addWidget(self.create_btn)
 
         self.status_label = QLabel("")
@@ -508,10 +519,20 @@ class MainWindow(QMainWindow):
         if not text:
             self.status_label.setText("Сначала напишите, что нарисовать.")
             return
+        if not self.cfg.get("runware_key"):
+            QMessageBox.warning(self, APP_NAME, "Сначала вставьте ключ Runware во вкладке «Настройки».")
+            self.tabs.setCurrentIndex(3)
+            return
         if has_cyrillic(text) and not self.cfg.get("claude_key"):
-            self.status_label.setText(
-                "Совет: нейросеть лучше понимает английский. Добавьте ключ Claude "
-                "в настройках — DreamDesk будет переводить запросы сам.")
+            answer = QMessageBox.question(
+                self, APP_NAME,
+                "Нейросеть-художник плохо понимает русский и украинский — "
+                "картинка может получиться совсем не той.\n\n"
+                "Добавьте ключ Claude в настройках, и DreamDesk будет сам переводить "
+                "и расписывать запрос. Или напишите запрос по-английски.\n\n"
+                "Всё равно рисовать с русским запросом?")
+            if answer != QMessageBox.Yes:
+                return
         self.start_generation(text, self.selected_style(), from_carousel=False)
 
     def start_generation(self, text, style, from_carousel):
@@ -519,6 +540,8 @@ class MainWindow(QMainWindow):
             return False
         self.carousel_job = from_carousel
         self.create_btn.setEnabled(False)
+        self.busy_step = 0
+        self.busy_timer.start(400)
         self.worker = GenerateWorker(text, style, self.cfg, screen_size())
         self.worker.progress.connect(self.status_label.setText)
         self.worker.done.connect(self.on_generated)
@@ -526,8 +549,19 @@ class MainWindow(QMainWindow):
         self.worker.start()
         return True
 
-    def on_generated(self, item):
+    def stop_busy(self):
+        self.busy_timer.stop()
+        self.create_btn.setText("Создать обои")
         self.create_btn.setEnabled(True)
+
+    def busy_tick(self):
+        frames = "⏳", "⌛"
+        self.busy_step += 1
+        dots = "." * (self.busy_step % 4)
+        self.create_btn.setText(f"{frames[self.busy_step % 2]} Рисую{dots}")
+
+    def on_generated(self, item):
+        self.stop_busy()
         self.store.add_image(item)
         self.current = item
         self.show_preview(item)
@@ -539,7 +573,7 @@ class MainWindow(QMainWindow):
             self.status_label.setText("Готово! Картинка сохранена в галерею.")
 
     def on_failed(self, message):
-        self.create_btn.setEnabled(True)
+        self.stop_busy()
         if self.carousel_job:
             self.carousel_job = False
             if self.cfg["source"] == "mixed" and self.change_from_gallery(any_image=True):
@@ -622,7 +656,10 @@ class MainWindow(QMainWindow):
                        + ("📁 " if item.get("source") == "own" else "")
                        + item["prompt"][:40])
             li = QListWidgetItem(QIcon(str(thumb)), caption)
-            li.setToolTip(f"{item['prompt']}\nСтиль: {item.get('style', '')}\n{item['created']}")
+            tip = f"{item['prompt']}\nСтиль: {item.get('style', '')}\n{item['created']}"
+            if item.get("final_prompt") and item["final_prompt"] != item["prompt"]:
+                tip += f"\n\nЗапрос для нейросети:\n{item['final_prompt']}"
+            li.setToolTip(tip)
             li.setData(Qt.UserRole, item)
             self.gallery_list.addItem(li)
             shown += 1
@@ -642,6 +679,7 @@ class MainWindow(QMainWindow):
         if item.get("source") != "own":
             a_again = menu.addAction("✨ Создать похожие (тот же запрос)")
         menu.addSeparator()
+        a_export = menu.addAction("💾 Сохранить копию в папку…")
         a_del = menu.addAction("🗑 Удалить")
         chosen = menu.exec(self.gallery_list.mapToGlobal(pos))
         if chosen == a_set:
@@ -653,10 +691,20 @@ class MainWindow(QMainWindow):
             for b in self.style_group.buttons():
                 b.setChecked(b.text() == item.get("style"))
             self.tabs.setCurrentIndex(0)
+        elif chosen == a_export:
+            self.export_image(item)
         elif chosen == a_del:
             if QMessageBox.question(self, APP_NAME, "Удалить эти обои из галереи?") == QMessageBox.Yes:
                 self.store.remove_image(item)
                 self.refresh_gallery()
+
+    def export_image(self, item):
+        import shutil
+        default = str(Path.home() / "Desktop" / f"DreamDesk_{item['file']}")
+        target, _ = QFileDialog.getSaveFileName(self, "Сохранить копию", default, "JPEG (*.jpg)")
+        if target:
+            shutil.copy2(GALLERY_DIR / item["file"], target)
+            QMessageBox.information(self, APP_NAME, f"Сохранено:\n{target}")
 
     def import_files(self, paths):
         added, failed = 0, 0
@@ -887,13 +935,14 @@ class MainWindow(QMainWindow):
         self.runware_edit.setPlaceholderText("Обязательно — ключ с сайта runware.ai")
         form.addRow("Ключ Runware:", self.runware_edit)
 
-        self.model_edit = QLineEdit(self.cfg["runware_model"])
-        form.addRow("Модель Runware:", self.model_edit)
-        model_hint = QLabel("runware:100@1 — быстрая и дешёвая (FLUX schnell). "
-                            "runware:101@1 — качественнее, но дороже (FLUX dev).")
-        model_hint.setObjectName("hint")
-        model_hint.setWordWrap(True)
-        form.addRow("", model_hint)
+        self.quality_combo = QComboBox()
+        for model, label in QUALITY.items():
+            self.quality_combo.addItem(label, model)
+        if self.cfg["runware_model"] not in QUALITY:
+            self.quality_combo.addItem(f"Своя модель: {self.cfg['runware_model']}",
+                                       self.cfg["runware_model"])
+        self.quality_combo.setCurrentIndex(self.quality_combo.findData(self.cfg["runware_model"]))
+        form.addRow("Качество:", self.quality_combo)
 
         self.claude_edit = QLineEdit(self.cfg["claude_key"])
         self.claude_edit.setEchoMode(QLineEdit.Password)
@@ -905,13 +954,19 @@ class MainWindow(QMainWindow):
         form.addRow(self.autostart_cb)
         lay.addLayout(form)
 
-        save_btn = QPushButton("💾 Сохранить настройки")
-        save_btn.clicked.connect(self.save_settings)
-        lay.addWidget(save_btn, 0, Qt.AlignLeft)
+        self.save_btn = QPushButton("💾 Сохранить настройки")
+        self.save_btn.setMinimumWidth(260)
+        self.save_btn.clicked.connect(self.save_settings)
+        lay.addWidget(self.save_btn, 0, Qt.AlignLeft)
 
         self.settings_status = QLabel("")
-        self.settings_status.setObjectName("hint")
+        self.settings_status.setWordWrap(True)
         lay.addWidget(self.settings_status)
+
+        self.keys_status = QLabel("")
+        self.keys_status.setStyleSheet("background:#1f1c2c; border-radius:10px; padding:12px;")
+        lay.addWidget(self.keys_status)
+        self.update_keys_status()
 
         about = QLabel(f"{APP_NAME} {APP_VERSION}\nОбои и настройки хранятся здесь:\n{DATA_DIR}")
         about.setObjectName("hint")
@@ -921,17 +976,46 @@ class MainWindow(QMainWindow):
         return w
 
     def save_settings(self):
+        self.save_btn.setEnabled(False)
+        self.save_btn.setText("⏳ Сохраняю…")
+        QApplication.processEvents()
         self.cfg["runware_key"] = self.runware_edit.text().strip()
         self.cfg["claude_key"] = self.claude_edit.text().strip()
-        self.cfg["runware_model"] = self.model_edit.text().strip() or "runware:100@1"
+        self.cfg["runware_model"] = self.quality_combo.currentData() or "runware:101@1"
         self.cfg["autostart"] = self.autostart_cb.isChecked()
+        problem = ""
         try:
             set_autostart(self.cfg["autostart"])
         except Exception as e:
-            self.settings_status.setText(f"Не удалось настроить автозапуск: {e}")
-            return
-        self.store.save_config()
-        self.settings_status.setText("Сохранено ✅")
+            problem = f"Автозапуск настроить не удалось: {e}"
+        try:
+            self.store.save_config()
+        except Exception as e:
+            problem = f"Не удалось сохранить: {e}"
+        self.update_keys_status()
+        QTimer.singleShot(500, lambda: self.finish_save(problem))
+
+    def finish_save(self, problem):
+        if problem:
+            self.save_btn.setText("⚠ Ошибка")
+            self.settings_status.setText(problem)
+        else:
+            self.save_btn.setText("✅ Сохранено!")
+            self.save_btn.setStyleSheet("background:#1f7a4d; border-color:#2fa86b; color:white;")
+            self.settings_status.setText("")
+        def reset():
+            self.save_btn.setText("💾 Сохранить настройки")
+            self.save_btn.setStyleSheet("")
+            self.save_btn.setEnabled(True)
+        QTimer.singleShot(2500, reset)
+
+    def update_keys_status(self):
+        def show(key):
+            return f"✅ сохранён (…{key[-4:]})" if len(key) >= 8 else ("✅ сохранён" if key else "❌ не указан")
+        self.keys_status.setText(
+            f"🔑 Ключ Runware: {show(self.cfg['runware_key'])}\n"
+            f"🔑 Ключ Claude: {show(self.cfg['claude_key'])}"
+            + ("" if self.cfg["claude_key"] else "  — без него пишите запросы по-английски"))
 
     # ------------------------------------------------ общее
     def set_cfg(self, key, value, refresh_status=False):
