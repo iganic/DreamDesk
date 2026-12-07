@@ -264,7 +264,8 @@ def improve_prompt(text, cfg):
     instruction = (
         "You write prompts for an image generation model that makes desktop wallpapers. "
         "Turn the user's request (it may be in Russian or Ukrainian) into one vivid English "
-        "prompt of 30-60 words: subject, setting, lighting, colors, mood. "
+        "prompt. Keep every detail the user asked for. If the request is short, expand it to "
+        "30-60 words: subject, setting, lighting, colors, mood. "
         "Reply with the prompt only, no quotes, no explanations.\n\nRequest: " + text)
     try:
         r = requests.post(
@@ -329,8 +330,9 @@ class GenerateWorker(QThread):
     def run(self):
         try:
             prompt = self.text
-            if self.cfg.get("claude_key"):
-                self.progress.emit("Улучшаю запрос…")
+            detailed = len(self.text.split()) >= 15
+            if self.cfg.get("claude_key") and (has_cyrillic(self.text) or not detailed):
+                self.progress.emit("Перевожу и улучшаю запрос…")
                 prompt = improve_prompt(self.text, self.cfg)
             parts = [prompt, STYLES.get(self.style, ""), WALLPAPER_SUFFIX]
             full = ", ".join(p for p in parts if p)
@@ -943,6 +945,9 @@ class MainWindow(QMainWindow):
                                        self.cfg["runware_model"])
         self.quality_combo.setCurrentIndex(self.quality_combo.findData(self.cfg["runware_model"]))
         form.addRow("Качество:", self.quality_combo)
+        self.custom_model = QLineEdit("" if self.cfg["runware_model"] in QUALITY else self.cfg["runware_model"])
+        self.custom_model.setPlaceholderText("Необязательно — ID любой модели из каталога Runware")
+        form.addRow("Своя модель:", self.custom_model)
 
         self.claude_edit = QLineEdit(self.cfg["claude_key"])
         self.claude_edit.setEchoMode(QLineEdit.Password)
@@ -981,7 +986,8 @@ class MainWindow(QMainWindow):
         QApplication.processEvents()
         self.cfg["runware_key"] = self.runware_edit.text().strip()
         self.cfg["claude_key"] = self.claude_edit.text().strip()
-        self.cfg["runware_model"] = self.quality_combo.currentData() or "runware:101@1"
+        self.cfg["runware_model"] = (self.custom_model.text().strip()
+                                     or self.quality_combo.currentData() or "runware:101@1")
         self.cfg["autostart"] = self.autostart_cb.isChecked()
         problem = ""
         try:
