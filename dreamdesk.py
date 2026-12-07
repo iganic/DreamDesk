@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
                                QTextEdit, QVBoxLayout, QWidget)
 
 APP_NAME = "DreamDesk"
-APP_VERSION = "0.5"
+APP_VERSION = "0.6"
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
 GALLERY_DIR = DATA_DIR / "gallery"
@@ -76,6 +76,8 @@ DEFAULT_CONFIG = {
     "runware_key": "",
     "claude_key": "",
     "elevenlabs_key": "",
+    "stt_mode": "local",
+    "whisper_size": "small",
     "runware_model": "runware:101@1",
     "config_version": 2,
     "my_models": [],
@@ -577,17 +579,60 @@ def transcribe(wav_bytes, key):
     return (r.json().get("text") or "").strip()
 
 
+WHISPER_SIZES = {
+    "base": "Быстрая (≈150 МБ) — проще, но иногда ошибается",
+    "small": "Точная (≈500 МБ) — рекомендую",
+}
+MODELS_DIR = DATA_DIR / "models"
+_whisper_cache = {}
+
+
+def whisper_downloaded(size):
+    return any(MODELS_DIR.glob(f"*faster-whisper-{size}*"))
+
+
+def transcribe_local(wav_bytes, size, progress=None):
+    """Распознавание речи прямо на компьютере (Whisper), без интернета."""
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError:
+        raise RuntimeError("Не установлен модуль распознавания (faster-whisper).")
+    if size not in _whisper_cache:
+        if progress:
+            progress("Загружаю модель распознавания…" if whisper_downloaded(size) else
+                     "Первый раз скачиваю модель распознавания (нужен интернет, один раз)…")
+        MODELS_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            _whisper_cache[size] = WhisperModel(size, device="cpu", compute_type="int8",
+                                                download_root=str(MODELS_DIR))
+        except Exception as e:
+            raise RuntimeError(f"Не удалось загрузить модель распознавания: {e}")
+    if progress:
+        progress("Распознаю речь на компьютере…")
+    import io
+    segments, _info = _whisper_cache[size].transcribe(io.BytesIO(wav_bytes), beam_size=1,
+                                                      vad_filter=True)
+    return " ".join(seg.text.strip() for seg in segments).strip()
+
+
 class TranscribeWorker(QThread):
     done = Signal(str)
     failed = Signal(str)
+    progress = Signal(str)
 
-    def __init__(self, wav, key):
+    def __init__(self, wav, cfg):
         super().__init__()
-        self.wav, self.key = wav, key
+        self.wav, self.cfg = wav, dict(cfg)
 
     def run(self):
         try:
-            self.done.emit(transcribe(self.wav, self.key))
+            if self.cfg.get("stt_mode") == "elevenlabs":
+                self.progress.emit("Распознаю речь (ElevenLabs)…")
+                text = transcribe(self.wav, self.cfg.get("elevenlabs_key", ""))
+            else:
+                text = transcribe_local(self.wav, self.cfg.get("whisper_size", "small"),
+                                        self.progress.emit)
+            self.done.emit(text)
         except Exception as e:
             self.failed.emit(str(e))
 
@@ -841,9 +886,10 @@ class MainWindow(QMainWindow):
             return
         if self.stt_worker and self.stt_worker.isRunning():
             return
-        if not self.cfg.get("elevenlabs_key"):
+        if self.cfg.get("stt_mode") == "elevenlabs" and not self.cfg.get("elevenlabs_key"):
             QMessageBox.information(self, APP_NAME,
-                                    "Для голосового ввода вставьте ключ ElevenLabs во вкладке «Настройки».")
+                                    "Выбрано распознавание через ElevenLabs, но ключ не указан.\n"
+                                    "Вставьте ключ или выберите «На компьютере» во вкладке «Настройки».")
             self.tabs.setCurrentIndex(3)
             return
         try:
@@ -876,7 +922,8 @@ class MainWindow(QMainWindow):
             self.status_label.setText("Ничего не записалось — попробуйте ещё раз.")
             return
         self.status_label.setText("Распознаю речь…")
-        self.stt_worker = TranscribeWorker(wav, self.cfg["elevenlabs_key"])
+        self.stt_worker = TranscribeWorker(wav, self.cfg)
+        self.stt_worker.progress.connect(self.status_label.setText)
         self.stt_worker.done.connect(self.on_transcribed)
         self.stt_worker.failed.connect(lambda m: (self.reset_mic(),
                                                   self.status_label.setText(f"Голос: {m}")))
@@ -1429,9 +1476,28 @@ class MainWindow(QMainWindow):
         self.claude_edit.setPlaceholderText("Необязательно — для перевода и улучшения запросов")
         form.addRow("Ключ Claude:", self.claude_edit)
 
+        self.stt_combo = QComboBox()
+        self.stt_combo.addItem("🖥 На компьютере — бесплатно, работает без интернета", "local")
+        self.stt_combo.addItem("☁ ElevenLabs — нужен ключ и интернет", "elevenlabs")
+        self.stt_combo.setCurrentIndex(self.stt_combo.findData(self.cfg.get("stt_mode", "local")))
+        form.addRow("Голосовой ввод 🎤:", self.stt_combo)
+        self.whisper_combo = QComboBox()
+        for size, label in WHISPER_SIZES.items():
+            self.whisper_combo.addItem(label, size)
+        self.whisper_combo.setCurrentIndex(self.whisper_combo.findData(self.cfg.get("whisper_size", "small")))
+        form.addRow("Модель на компьютере:", self.whisper_combo)
+        stt_hint = QLabel("Модель на компьютере скачивается один раз при первом использовании 🎤, "
+                          "дальше распознавание работает даже без интернета.")
+        stt_hint.setObjectName("hint")
+        stt_hint.setWordWrap(True)
+        form.addRow("", stt_hint)
+        self.stt_combo.currentIndexChanged.connect(
+            lambda _: self.whisper_combo.setEnabled(self.stt_combo.currentData() == "local"))
+        self.whisper_combo.setEnabled(self.stt_combo.currentData() == "local")
+
         self.eleven_edit = QLineEdit(self.cfg.get("elevenlabs_key", ""))
         self.eleven_edit.setEchoMode(QLineEdit.Password)
-        self.eleven_edit.setPlaceholderText("Необязательно — для голосового ввода 🎤")
+        self.eleven_edit.setPlaceholderText("Нужен, только если выбран голосовой ввод через ElevenLabs")
         form.addRow("Ключ ElevenLabs:", self.eleven_edit)
 
         self.autostart_cb = QCheckBox("Запускать DreamDesk вместе с Windows (нужно для карусели)")
@@ -1467,6 +1533,8 @@ class MainWindow(QMainWindow):
         self.cfg["runware_key"] = self.runware_edit.text().strip()
         self.cfg["claude_key"] = self.claude_edit.text().strip()
         self.cfg["elevenlabs_key"] = self.eleven_edit.text().strip()
+        self.cfg["stt_mode"] = self.stt_combo.currentData()
+        self.cfg["whisper_size"] = self.whisper_combo.currentData()
         self.cfg["autostart"] = self.autostart_cb.isChecked()
         problem = ""
         try:
@@ -1530,8 +1598,9 @@ class MainWindow(QMainWindow):
             f"🔑 Ключ Runware: {show(self.cfg['runware_key'])}\n"
             f"🔑 Ключ Claude: {show(self.cfg['claude_key'])}"
             + ("" if self.cfg["claude_key"] else "  — без него для FLUX пишите по-английски")
-            + f"\n🎤 Ключ ElevenLabs: {show(self.cfg.get('elevenlabs_key', ''))}"
-            + ("" if self.cfg.get("elevenlabs_key") else "  — нужен для голосового ввода"))
+            + ("\n🎤 Голос: распознаётся на компьютере, бесплатно"
+               if self.cfg.get("stt_mode", "local") == "local"
+               else f"\n🎤 Голос через ElevenLabs, ключ: {show(self.cfg.get('elevenlabs_key', ''))}"))
 
     # ------------------------------------------------ общее
     def set_cfg(self, key, value, refresh_status=False):

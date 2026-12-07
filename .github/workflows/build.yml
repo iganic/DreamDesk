@@ -26,7 +26,7 @@ jobs:
       - name: Build EXE
         run: |
           python make_icon.py
-          pyinstaller --noconfirm --clean --windowed --name DreamDesk --icon icon.ico dreamdesk.py
+          pyinstaller --noconfirm --clean --windowed --name DreamDesk --icon icon.ico --collect-all faster_whisper --collect-all ctranslate2 dreamdesk.py
 
       - name: Build installer
         run: |
