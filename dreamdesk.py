@@ -20,7 +20,7 @@ from PySide6.QtGui import (QAction, QColor, QFont, QIcon, QLinearGradient,
                            QPainter, QPixmap)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
-                               QComboBox, QFormLayout, QHBoxLayout, QLabel,
+                               QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem,
                                QMainWindow, QMenu, QMessageBox, QPushButton,
                                QSpinBox, QSystemTrayIcon, QTabWidget,
@@ -198,6 +198,51 @@ def generation_size(sw, sh):
     return w, h
 
 
+IMAGE_FILTER = "Картинки (*.jpg *.jpeg *.png *.bmp *.webp *.gif *.tif *.tiff)"
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif", ".tif", ".tiff", ""}
+
+
+def current_wallpaper_path():
+    """Путь к картинке, которая сейчас стоит на рабочем столе Windows."""
+    if not IS_WINDOWS:
+        return None
+    buf = ctypes.create_unicode_buffer(1024)
+    SPI_GETDESKWALLPAPER = 0x0073
+    ctypes.windll.user32.SystemParametersInfoW(SPI_GETDESKWALLPAPER, 1024, buf, 0)
+    candidates = [buf.value,
+                  os.path.join(os.environ.get("APPDATA", ""),
+                               r"Microsoft\Windows\Themes\TranscodedWallpaper")]
+    for c in candidates:
+        if c and os.path.isfile(c):
+            return Path(c)
+    return None
+
+
+def import_image(src, screen):
+    """Копирует свою картинку в галерею, подгоняя под размер экрана."""
+    src = Path(src)
+    sw, sh = screen
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    name = f"own_{stamp}_{uuid.uuid4().hex[:6]}"
+    with Image.open(src) as im:
+        im = ImageOps.exif_transpose(im).convert("RGB")
+        fitted = ImageOps.fit(im, (sw, sh), Image.LANCZOS)
+        fitted.save(GALLERY_DIR / f"{name}.jpg", quality=95)
+        thumb = fitted.copy()
+        thumb.thumbnail((360, 360))
+        thumb.save(GALLERY_DIR / f"{name}_thumb.jpg", quality=85)
+    title = src.stem if src.name != "TranscodedWallpaper" else "Мои прежние обои"
+    return {
+        "file": f"{name}.jpg",
+        "thumb": f"{name}_thumb.jpg",
+        "prompt": title,
+        "style": "Своя картинка",
+        "source": "own",
+        "created": datetime.now().isoformat(timespec="seconds"),
+        "favorite": False,
+    }
+
+
 # ---------------------------------------------------------------- нейросети
 def has_cyrillic(text):
     return any("а" <= ch.lower() <= "я" or ch.lower() in "ёіїєґ" for ch in text)
@@ -366,6 +411,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
         self.setWindowIcon(make_app_icon())
         self.resize(1000, 720)
+        self.setAcceptDrops(True)
 
         tabs = QTabWidget()
         tabs.addTab(self.build_create_tab(), "✨ Создать")
@@ -529,12 +575,20 @@ class MainWindow(QMainWindow):
         self.fav_only_cb = QCheckBox("Только избранные")
         self.fav_only_cb.toggled.connect(self.refresh_gallery)
         top.addWidget(self.fav_only_cb)
+        add_btn = QPushButton("➕ Добавить свои")
+        add_btn.clicked.connect(self.add_own_images)
+        top.addWidget(add_btn)
+        cur_btn = QPushButton("🖥 Добавить текущие обои")
+        cur_btn.setToolTip("Забрать в галерею картинку, которая сейчас стоит на рабочем столе")
+        cur_btn.clicked.connect(self.add_current_wallpaper)
+        top.addWidget(cur_btn)
         open_btn = QPushButton("📂 Открыть папку")
         open_btn.clicked.connect(lambda: IS_WINDOWS and os.startfile(str(GALLERY_DIR)))
         top.addWidget(open_btn)
         lay.addLayout(top)
 
-        hint = QLabel("Двойной щелчок — поставить на рабочий стол. Правая кнопка — меню.")
+        hint = QLabel("Двойной щелчок — поставить на рабочий стол. Правая кнопка — меню. "
+                      "Свои картинки можно просто перетащить мышкой в это окно.")
         hint.setObjectName("hint")
         lay.addWidget(hint)
 
@@ -546,6 +600,7 @@ class MainWindow(QMainWindow):
         self.gallery_list.setMovement(QListWidget.Static)
         self.gallery_list.setSpacing(6)
         self.gallery_list.setWordWrap(True)
+        self.gallery_list.setDragDropMode(QListWidget.NoDragDrop)
         self.gallery_list.itemDoubleClicked.connect(
             lambda it: self.apply_wallpaper(it.data(Qt.UserRole)))
         self.gallery_list.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -563,7 +618,9 @@ class MainWindow(QMainWindow):
             thumb = GALLERY_DIR / item.get("thumb", item["file"])
             if not thumb.exists():
                 thumb = GALLERY_DIR / item["file"]
-            caption = ("❤ " if item.get("favorite") else "") + item["prompt"][:40]
+            caption = (("❤ " if item.get("favorite") else "")
+                       + ("📁 " if item.get("source") == "own" else "")
+                       + item["prompt"][:40])
             li = QListWidgetItem(QIcon(str(thumb)), caption)
             li.setToolTip(f"{item['prompt']}\nСтиль: {item.get('style', '')}\n{item['created']}")
             li.setData(Qt.UserRole, item)
@@ -581,7 +638,9 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         a_set = menu.addAction("🖥 Поставить на рабочий стол")
         a_fav = menu.addAction("💔 Убрать из избранного" if item.get("favorite") else "❤ В избранное")
-        a_again = menu.addAction("✨ Создать похожие (тот же запрос)")
+        a_again = None
+        if item.get("source") != "own":
+            a_again = menu.addAction("✨ Создать похожие (тот же запрос)")
         menu.addSeparator()
         a_del = menu.addAction("🗑 Удалить")
         chosen = menu.exec(self.gallery_list.mapToGlobal(pos))
@@ -589,7 +648,7 @@ class MainWindow(QMainWindow):
             self.apply_wallpaper(item)
         elif chosen == a_fav:
             self.toggle_favorite(item)
-        elif chosen == a_again:
+        elif a_again is not None and chosen == a_again:
             self.prompt_edit.setPlainText(item["prompt"])
             for b in self.style_group.buttons():
                 b.setChecked(b.text() == item.get("style"))
@@ -598,6 +657,52 @@ class MainWindow(QMainWindow):
             if QMessageBox.question(self, APP_NAME, "Удалить эти обои из галереи?") == QMessageBox.Yes:
                 self.store.remove_image(item)
                 self.refresh_gallery()
+
+    def import_files(self, paths):
+        added, failed = 0, 0
+        for path in paths:
+            try:
+                self.store.add_image(import_image(path, screen_size()))
+                added += 1
+            except Exception:
+                failed += 1
+        self.refresh_gallery()
+        msg = f"Добавлено картинок: {added}."
+        if failed:
+            msg += f" Не удалось открыть: {failed}."
+        self.gallery_info.setText(self.gallery_info.text() + "   ·   " + msg)
+        return added
+
+    def add_own_images(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Выберите свои картинки", str(Path.home() / "Pictures"), IMAGE_FILTER)
+        if paths:
+            self.import_files(paths)
+
+    def add_current_wallpaper(self):
+        path = current_wallpaper_path()
+        if not path:
+            QMessageBox.information(self, APP_NAME,
+                                    "Не удалось найти текущие обои рабочего стола.\n"
+                                    "Добавьте картинку кнопкой «Добавить свои».")
+            return
+        if path.parent == GALLERY_DIR:
+            QMessageBox.information(self, APP_NAME, "Эти обои уже есть в галерее DreamDesk 🙂")
+            return
+        if self.import_files([path]):
+            self.cfg["current_file"] = self.store.gallery[0]["file"]
+            self.store.save_config()
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+        paths = [p for p in paths if Path(p).suffix.lower() in IMAGE_EXT and os.path.isfile(p)]
+        if paths:
+            self.import_files(paths)
+            self.tabs.setCurrentIndex(1)
 
     def toggle_favorite(self, item):
         for g in self.store.gallery:
