@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
                                QTextEdit, QVBoxLayout, QWidget)
 
 APP_NAME = "DreamDesk"
-APP_VERSION = "0.9.3"
+APP_VERSION = "0.9.4"
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
 GALLERY_DIR = DATA_DIR / "gallery"
@@ -476,11 +476,13 @@ def outpaint_plan(scale, screen):
     """Размер исходника и сколько пикселей дорисовать с каждой стороны,
     чтобы картинка оказалась в центре и итог был в пропорциях экрана."""
     sw, sh = screen
-    src_w = 1024
-    src_h = r64(src_w * sh / sw) or 576
-    side = r64((src_w / scale - src_w) / 2)
-    final_w = src_w + 2 * side
-    top = r64((final_w * sh / sw - src_h) / 2)
+    for src_w in range(1024, 255, -64):   # модель принимает итог не больше 2048 px
+        src_h = r64(src_w * sh / sw) or 64
+        side = r64((src_w / scale - src_w) / 2)
+        final_w = src_w + 2 * side
+        top = r64((final_w * sh / sw - src_h) / 2)
+        if final_w <= 2048 and src_h + 2 * top <= 2048:
+            break
     return (src_w, src_h), {"left": side, "right": side, "top": top, "bottom": top}
 
 
