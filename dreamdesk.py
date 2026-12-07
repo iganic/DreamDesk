@@ -20,14 +20,14 @@ from PySide6.QtGui import (QAction, QColor, QFont, QIcon, QLinearGradient,
                            QPainter, QPixmap)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
-                               QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
+                               QComboBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem,
                                QMainWindow, QMenu, QMessageBox, QPushButton,
                                QSpinBox, QSystemTrayIcon, QTabWidget,
                                QTextEdit, QVBoxLayout, QWidget)
 
 APP_NAME = "DreamDesk"
-APP_VERSION = "0.2"
+APP_VERSION = "0.3"
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
 GALLERY_DIR = DATA_DIR / "gallery"
@@ -53,10 +53,16 @@ STYLES = {
 }
 WALLPAPER_SUFFIX = "desktop wallpaper, wide composition, no text, no watermark, no letters"
 
-QUALITY = {
-    "runware:101@1": "Высокое качество (FLUX dev) — рекомендую",
-    "runware:100@1": "Быстро и дёшево (FLUX schnell)",
-}
+# Встроенный список моделей. Цены Runware через API не отдаёт, поэтому
+# здесь известные цены, а реальную цену программа запоминает после генерации.
+MODEL_CATALOG = [
+    {"air": "runware:100@1", "name": "FLUX schnell — быстро и дёшево", "price": ""},
+    {"air": "runware:101@1", "name": "FLUX dev — хорошее качество", "price": ""},
+    {"air": "google:nano-banana@2.1", "name": "Nano Banana 2.1 (Google) — понимает сложные сюжеты",
+     "price": "$0.034 (1K) · $0.050 (2K)"},
+    {"air": "google:4@2", "name": "Nano Banana Pro (Google)", "price": ""},
+    {"air": "google:2@1", "name": "Imagen 4 (Google)", "price": ""},
+]
 
 UNITS = {"часов": 1, "дней": 24, "недель": 24 * 7}
 SOURCES = {
@@ -71,6 +77,10 @@ DEFAULT_CONFIG = {
     "claude_key": "",
     "runware_model": "runware:101@1",
     "config_version": 2,
+    "my_models": [],
+    "model_costs": {},
+    "model_sizes": {},
+    "spent_total": 0.0,
     "claude_model": "claude-haiku-5-5",
     "auto_set": True,
     "autostart": False,
@@ -283,24 +293,29 @@ def improve_prompt(text, cfg):
         return text
 
 
-def generate_image(prompt, width, height, cfg):
-    key = cfg.get("runware_key", "").strip()
-    if not key:
-        raise RuntimeError("Не указан ключ Runware. Откройте вкладку «Настройки».")
-    task = {
-        "taskType": "imageInference",
-        "taskUUID": str(uuid.uuid4()),
-        "positivePrompt": prompt[:2900],
-        "width": width,
-        "height": height,
-        "model": cfg.get("runware_model") or "runware:100@1",
-        "numberResults": 1,
-        "outputType": "URL",
-        "outputFormat": "JPG",
-    }
+def size_options(model, w, h):
+    """Разные модели принимают разные размеры. Пробуем по очереди."""
+    landscape = w >= h
+    def o(a, b):
+        return {"width": a, "height": b} if landscape else {"width": b, "height": a}
+    opts = [{"width": w, "height": h}, o(1344, 768), o(1408, 768), {"resolution": "2K"},
+            o(1024, 576), {"width": 1024, "height": 1024}]
+    if model.startswith("google:"):
+        opts = [o(1408, 768), {"resolution": "2K"}] + opts
+    unique = []
+    for x in opts:
+        if x not in unique:
+            unique.append(x)
+    return unique
+
+
+SIZE_WORDS = ("width", "height", "dimension", "resolution", "size", "aspect")
+
+
+def runware_request(tasks, key, timeout=180):
     try:
-        r = requests.post(RUNWARE_URL, json=[task],
-                          headers={"Authorization": f"Bearer {key}"}, timeout=180)
+        r = requests.post(RUNWARE_URL, json=tasks,
+                          headers={"Authorization": f"Bearer {key}"}, timeout=timeout)
     except requests.RequestException:
         raise RuntimeError("Нет связи с сервером. Проверьте интернет.")
     try:
@@ -310,12 +325,56 @@ def generate_image(prompt, width, height, cfg):
     if data.get("errors"):
         msg = data["errors"][0].get("message", "неизвестная ошибка")
         raise RuntimeError(f"Runware: {msg}")
-    items = data.get("data") or []
-    if not items or not items[0].get("imageURL"):
-        raise RuntimeError("Нейросеть не вернула картинку. Попробуйте ещё раз.")
-    img = requests.get(items[0]["imageURL"], timeout=120)
-    img.raise_for_status()
-    return img.content
+    return data.get("data") or []
+
+
+def generate_image(prompt, width, height, cfg):
+    """Возвращает (картинка, цена, какой размер подошёл)."""
+    key = cfg.get("runware_key", "").strip()
+    if not key:
+        raise RuntimeError("Не указан ключ Runware. Откройте вкладку «Настройки».")
+    model = cfg.get("runware_model") or "runware:101@1"
+    options = size_options(model, width, height)
+    known = cfg.get("model_sizes", {}).get(model)
+    if known in options:
+        options.remove(known)
+        options.insert(0, known)
+    last_error = None
+    for size in options:
+        task = {
+            "taskType": "imageInference",
+            "taskUUID": str(uuid.uuid4()),
+            "positivePrompt": prompt[:2900],
+            "model": model,
+            "numberResults": 1,
+            "outputType": "URL",
+            "outputFormat": "JPG",
+            "includeCost": True,
+        }
+        task.update(size)
+        try:
+            items = runware_request([task], key)
+        except RuntimeError as e:
+            last_error = e
+            if any(word in str(e).lower() for word in SIZE_WORDS):
+                continue  # модель не приняла размер — пробуем другой
+            raise
+        if not items or not items[0].get("imageURL"):
+            raise RuntimeError("Нейросеть не вернула картинку. Попробуйте ещё раз.")
+        img = requests.get(items[0]["imageURL"], timeout=120)
+        img.raise_for_status()
+        return img.content, items[0].get("cost"), size
+    raise last_error or RuntimeError("Модель не приняла ни один размер.")
+
+
+def search_models(query, key):
+    task = {"taskType": "modelSearch", "taskUUID": str(uuid.uuid4()),
+            "search": query, "category": "checkpoint", "visibility": "all",
+            "offset": 0, "limit": 50}
+    items = runware_request([task], key, timeout=30)
+    if items and isinstance(items[0], dict) and "results" in items[0]:
+        items = items[0]["results"]
+    return [m for m in items if isinstance(m, dict) and m.get("air")]
 
 
 class GenerateWorker(QThread):
@@ -340,7 +399,7 @@ class GenerateWorker(QThread):
             sw, sh = self.screen
             gw, gh = generation_size(sw, sh)
             self.progress.emit("Рисую обои… (обычно 10–40 секунд)")
-            raw = generate_image(full, gw, gh, self.cfg)
+            raw, cost, size_used = generate_image(full, gw, gh, self.cfg)
 
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             name = f"dream_{stamp}_{uuid.uuid4().hex[:6]}"
@@ -360,6 +419,9 @@ class GenerateWorker(QThread):
                 "prompt": self.text,
                 "final_prompt": self.final_prompt,
                 "style": self.style,
+                "model": self.cfg.get("runware_model"),
+                "cost": cost,
+                "size_used": size_used,
                 "created": datetime.now().isoformat(timespec="seconds"),
                 "favorite": False,
             })
@@ -408,6 +470,66 @@ QLabel#hint { color: #8f8aa8; font-size: 12px; }
 QLabel#title { font-size: 22px; font-weight: bold; }
 QCheckBox::indicator { width: 18px; height: 18px; }
 """
+
+
+class ModelSearchDialog(QDialog):
+    def __init__(self, parent, key):
+        super().__init__(parent)
+        self.key = key
+        self.chosen = None
+        self.setWindowTitle("Каталог моделей Runware")
+        self.resize(760, 560)
+        lay = QVBoxLayout(self)
+        row = QHBoxLayout()
+        self.query = QLineEdit()
+        self.query.setPlaceholderText("Что ищем? Например: flux, realistic, anime, landscape")
+        self.query.returnPressed.connect(self.run_search)
+        row.addWidget(self.query, 1)
+        btn = QPushButton("🔍 Искать")
+        btn.clicked.connect(self.run_search)
+        row.addWidget(btn)
+        lay.addLayout(row)
+        self.info = QLabel("Введите слово и нажмите «Искать».")
+        self.info.setObjectName("hint")
+        self.info.setWordWrap(True)
+        lay.addWidget(self.info)
+        self.results = QListWidget()
+        self.results.itemDoubleClicked.connect(lambda _: self.accept_choice())
+        lay.addWidget(self.results, 1)
+        add = QPushButton("➕ Добавить выбранную модель")
+        add.setObjectName("primary")
+        add.clicked.connect(self.accept_choice)
+        lay.addWidget(add)
+
+    def run_search(self):
+        text = self.query.text().strip()
+        self.results.clear()
+        self.info.setText("Ищу…")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        QApplication.processEvents()
+        try:
+            found = search_models(text, self.key)
+        except Exception as e:
+            self.info.setText(f"Не получилось: {e}")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        for m in found:
+            name = m.get("name") or m["air"]
+            version = m.get("version") or ""
+            arch = m.get("architecture") or ""
+            li = QListWidgetItem(f"{name} {version}   ·   {arch}   ·   {m['air']}")
+            li.setToolTip(m.get("comment") or "")
+            li.setData(Qt.UserRole, {"air": m["air"], "name": f"{name} {version}".strip()})
+            self.results.addItem(li)
+        self.info.setText(f"Найдено: {len(found)}. Цену программа покажет после первой "
+                          "картинки этой моделью." if found else "Ничего не нашлось — попробуйте другое слово.")
+
+    def accept_choice(self):
+        li = self.results.currentItem()
+        if li:
+            self.chosen = li.data(Qt.UserRole)
+            self.accept()
 
 
 class MainWindow(QMainWindow):
@@ -475,6 +597,18 @@ class MainWindow(QMainWindow):
         style_row.addStretch()
         lay.addLayout(style_row)
 
+        model_row = QHBoxLayout()
+        model_row.addWidget(QLabel("Нейросеть:"))
+        self.model_combo = QComboBox()
+        self.model_combo.setMinimumWidth(520)
+        self.model_combo.activated.connect(self.on_model_chosen)
+        model_row.addWidget(self.model_combo, 1)
+        self.spent_label = QLabel("")
+        self.spent_label.setObjectName("hint")
+        model_row.addWidget(self.spent_label)
+        lay.addLayout(model_row)
+        self.fill_model_combo()
+
         row = QHBoxLayout()
         self.auto_set_cb = QCheckBox("Сразу поставить на рабочий стол")
         self.auto_set_cb.setChecked(self.cfg["auto_set"])
@@ -511,6 +645,42 @@ class MainWindow(QMainWindow):
         actions.addStretch()
         lay.addLayout(actions)
         return w
+
+    def all_models(self):
+        models = [dict(m) for m in MODEL_CATALOG]
+        known = {m["air"] for m in models}
+        for m in self.cfg.get("my_models", []):
+            if m["air"] not in known:
+                models.append(dict(m, mine=True))
+                known.add(m["air"])
+        current = self.cfg.get("runware_model")
+        if current and current not in known:
+            models.append({"air": current, "name": current, "price": "", "mine": True})
+        return models
+
+    def price_text(self, m):
+        cost = self.cfg.get("model_costs", {}).get(m["air"])
+        if isinstance(cost, (int, float)):
+            return f"≈ ${cost:.4f} за картинку (по факту)"
+        return m.get("price") or "цена узнается после первой картинки"
+
+    def fill_model_combo(self):
+        if not hasattr(self, "model_combo"):
+            return
+        self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+        for m in self.all_models():
+            label = f"{'⭐ ' if m.get('mine') else ''}{m['name']}   ·   {self.price_text(m)}"
+            self.model_combo.addItem(label, m["air"])
+            self.model_combo.setItemData(self.model_combo.count() - 1,
+                                         f"ID: {m['air']}", Qt.ToolTipRole)
+        idx = self.model_combo.findData(self.cfg.get("runware_model"))
+        self.model_combo.setCurrentIndex(max(idx, 0))
+        self.model_combo.blockSignals(False)
+        self.spent_label.setText(f"Потрачено всего: ${float(self.cfg.get('spent_total', 0)):.2f}")
+
+    def on_model_chosen(self, index):
+        self.set_cfg("runware_model", self.model_combo.itemData(index))
 
     def selected_style(self):
         b = self.style_group.checkedButton()
@@ -564,6 +734,15 @@ class MainWindow(QMainWindow):
 
     def on_generated(self, item):
         self.stop_busy()
+        model = item.get("model")
+        size_used = item.pop("size_used", None)
+        if model and size_used:
+            self.cfg.setdefault("model_sizes", {})[model] = size_used
+        if model and isinstance(item.get("cost"), (int, float)):
+            self.cfg.setdefault("model_costs", {})[model] = item["cost"]
+            self.cfg["spent_total"] = float(self.cfg.get("spent_total", 0)) + item["cost"]
+        self.store.save_config()
+        self.fill_model_combo()
         self.store.add_image(item)
         self.current = item
         self.show_preview(item)
@@ -659,6 +838,10 @@ class MainWindow(QMainWindow):
                        + item["prompt"][:40])
             li = QListWidgetItem(QIcon(str(thumb)), caption)
             tip = f"{item['prompt']}\nСтиль: {item.get('style', '')}\n{item['created']}"
+            if item.get("model"):
+                tip += f"\nНейросеть: {item['model']}"
+            if isinstance(item.get("cost"), (int, float)):
+                tip += f"   ·   цена: ${item['cost']:.4f}"
             if item.get("final_prompt") and item["final_prompt"] != item["prompt"]:
                 tip += f"\n\nЗапрос для нейросети:\n{item['final_prompt']}"
             li.setToolTip(tip)
@@ -937,17 +1120,22 @@ class MainWindow(QMainWindow):
         self.runware_edit.setPlaceholderText("Обязательно — ключ с сайта runware.ai")
         form.addRow("Ключ Runware:", self.runware_edit)
 
-        self.quality_combo = QComboBox()
-        for model, label in QUALITY.items():
-            self.quality_combo.addItem(label, model)
-        if self.cfg["runware_model"] not in QUALITY:
-            self.quality_combo.addItem(f"Своя модель: {self.cfg['runware_model']}",
-                                       self.cfg["runware_model"])
-        self.quality_combo.setCurrentIndex(self.quality_combo.findData(self.cfg["runware_model"]))
-        form.addRow("Качество:", self.quality_combo)
-        self.custom_model = QLineEdit("" if self.cfg["runware_model"] in QUALITY else self.cfg["runware_model"])
-        self.custom_model.setPlaceholderText("Необязательно — ID любой модели из каталога Runware")
-        form.addRow("Своя модель:", self.custom_model)
+        models_row = QHBoxLayout()
+        find_btn = QPushButton("🔍 Найти модели в каталоге Runware")
+        find_btn.clicked.connect(self.open_model_search)
+        models_row.addWidget(find_btn)
+        self.add_id_edit = QLineEdit()
+        self.add_id_edit.setPlaceholderText("или вставьте ID модели, например google:4@3")
+        models_row.addWidget(self.add_id_edit, 1)
+        add_id_btn = QPushButton("➕ Добавить")
+        add_id_btn.clicked.connect(self.add_model_by_id)
+        models_row.addWidget(add_id_btn)
+        form.addRow("Модели:", models_row)
+        models_hint = QLabel("Добавленные модели появляются со ⭐ в списке «Нейросеть» на вкладке «Создать». "
+                             "Каталог моделей с описаниями: runware.ai/models")
+        models_hint.setObjectName("hint")
+        models_hint.setWordWrap(True)
+        form.addRow("", models_hint)
 
         self.claude_edit = QLineEdit(self.cfg["claude_key"])
         self.claude_edit.setEchoMode(QLineEdit.Password)
@@ -986,8 +1174,6 @@ class MainWindow(QMainWindow):
         QApplication.processEvents()
         self.cfg["runware_key"] = self.runware_edit.text().strip()
         self.cfg["claude_key"] = self.claude_edit.text().strip()
-        self.cfg["runware_model"] = (self.custom_model.text().strip()
-                                     or self.quality_combo.currentData() or "runware:101@1")
         self.cfg["autostart"] = self.autostart_cb.isChecked()
         problem = ""
         try:
@@ -1000,6 +1186,35 @@ class MainWindow(QMainWindow):
             problem = f"Не удалось сохранить: {e}"
         self.update_keys_status()
         QTimer.singleShot(500, lambda: self.finish_save(problem))
+
+    def add_my_model(self, air, name=None):
+        air = air.strip()
+        if not air:
+            return
+        mine = self.cfg.setdefault("my_models", [])
+        if air not in [m["air"] for m in mine] and air not in [m["air"] for m in MODEL_CATALOG]:
+            mine.append({"air": air, "name": name or air, "price": ""})
+        self.cfg["runware_model"] = air
+        self.store.save_config()
+        self.fill_model_combo()
+
+    def add_model_by_id(self):
+        air = self.add_id_edit.text().strip()
+        if air:
+            self.add_my_model(air)
+            self.add_id_edit.clear()
+            QMessageBox.information(self, APP_NAME, f"Модель {air} добавлена и выбрана.")
+
+    def open_model_search(self):
+        key = self.runware_edit.text().strip() or self.cfg["runware_key"]
+        if not key:
+            QMessageBox.warning(self, APP_NAME, "Сначала вставьте ключ Runware.")
+            return
+        dlg = ModelSearchDialog(self, key)
+        if dlg.exec() and dlg.chosen:
+            self.add_my_model(dlg.chosen["air"], dlg.chosen["name"])
+            QMessageBox.information(self, APP_NAME,
+                                    f"Модель «{dlg.chosen['name']}» добавлена и выбрана.")
 
     def finish_save(self, problem):
         if problem:
