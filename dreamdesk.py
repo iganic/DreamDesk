@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
                                QTextEdit, QVBoxLayout, QWidget)
 
 APP_NAME = "DreamDesk"
-APP_VERSION = "0.9.7"
+APP_VERSION = "1.0-beta"
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
 GALLERY_DIR = DATA_DIR / "gallery"
@@ -419,14 +419,34 @@ def generate_image(prompt, width, height, cfg, refs=None):
     raise last_error or RuntimeError("Модель не приняла ни один размер.")
 
 
-def search_models(query, key):
+MODEL_SOURCES = {"official": "Официальные (Google, xAI, FLUX, OpenAI…)",
+                 "community": "Сообщество (тысячи моделей энтузиастов)", "": "Все"}
+
+
+def search_models(query, key, source="official", offset=0, limit=20):
+    """Каталог моделей Runware, которые рисуют картинки по тексту.
+    Возвращает (список моделей, всего найдено)."""
     task = {"taskType": "modelSearch", "taskUUID": str(uuid.uuid4()),
-            "search": query, "category": "checkpoint", "visibility": "all",
-            "offset": 0, "limit": 50}
-    items = runware_request([task], key, timeout=30)
+            "offset": offset, "limit": limit, "capabilities": ["io:text-to-image"]}
+    if query and len(query) >= 2:
+        task["search"] = query[:48]
+    if source:
+        task["source"] = source
+    if source == "community":
+        task["category"] = "checkpoint"
+    try:
+        items = runware_request([task], key, timeout=30)
+    except RuntimeError as e:
+        if "capabilit" not in str(e).lower():
+            raise
+        task.pop("capabilities")  # если фильтр не принят — ищем без него
+        items = runware_request([task], key, timeout=30)
+    total = None
     if items and isinstance(items[0], dict) and "results" in items[0]:
+        total = items[0].get("totalResults")
         items = items[0]["results"]
-    return [m for m in items if isinstance(m, dict) and m.get("air")]
+    models = [m for m in items if isinstance(m, dict) and m.get("air")]
+    return models, (total if isinstance(total, int) else len(models))
 
 
 # ---------------------------------------------------------------- рамка под значками
@@ -990,63 +1010,158 @@ class TranscribeWorker(QThread):
 
 
 class ModelSearchDialog(QDialog):
-    def __init__(self, parent, key):
+    """Каталог моделей Runware: листать страницами, отмечать галочками, добавлять."""
+    PAGE = 20
+
+    def __init__(self, parent, key, known_airs):
         super().__init__(parent)
-        self.key = key
-        self.chosen = None
+        self.key, self.known = key, set(known_airs)
+        self.chosen = []
+        self.page = 0
+        self.total = 0
         self.setWindowTitle("Каталог моделей Runware")
-        self.resize(760, 560)
+        self.resize(860, 640)
         lay = QVBoxLayout(self)
         row = QHBoxLayout()
+        self.source = QComboBox()
+        for code, label in MODEL_SOURCES.items():
+            self.source.addItem(label, code)
+        self.source.currentIndexChanged.connect(lambda _: self.load(0))
+        row.addWidget(self.source)
         self.query = QLineEdit()
-        self.query.setPlaceholderText("Что ищем? Например: flux, realistic, anime, landscape")
-        self.query.returnPressed.connect(self.run_search)
+        self.query.setPlaceholderText("Поиск (необязательно): grok, flux, realistic, anime…")
+        self.query.returnPressed.connect(lambda: self.load(0))
         row.addWidget(self.query, 1)
         btn = QPushButton("🔍 Искать")
-        btn.clicked.connect(self.run_search)
+        btn.clicked.connect(lambda: self.load(0))
         row.addWidget(btn)
         lay.addLayout(row)
-        self.info = QLabel("Введите слово и нажмите «Искать».")
+        self.info = QLabel("")
         self.info.setObjectName("hint")
         self.info.setWordWrap(True)
+        self.info.setMinimumHeight(40)
         lay.addWidget(self.info)
         self.results = QListWidget()
-        self.results.itemDoubleClicked.connect(lambda _: self.accept_choice())
+        self.results.itemChanged.connect(self.on_mark)
         lay.addWidget(self.results, 1)
-        add = QPushButton("➕ Добавить выбранную модель")
+        nav = QHBoxLayout()
+        self.prev_btn = QPushButton("◀ Назад")
+        self.prev_btn.clicked.connect(lambda: self.load(self.page - 1))
+        self.next_btn = QPushButton("Вперёд ▶")
+        self.next_btn.clicked.connect(lambda: self.load(self.page + 1))
+        self.page_label = QLabel("")
+        nav.addWidget(self.prev_btn)
+        nav.addStretch()
+        nav.addWidget(self.page_label)
+        nav.addStretch()
+        nav.addWidget(self.next_btn)
+        lay.addLayout(nav)
+        add = QPushButton("➕ Добавить отмеченные в мой список")
         add.setObjectName("primary")
         add.clicked.connect(self.accept_choice)
         lay.addWidget(add)
+        self.marked = {}  # air -> name, отмеченные на любых страницах
+        QTimer.singleShot(100, lambda: self.load(0))
 
-    def run_search(self):
-        text = self.query.text().strip()
+    def load(self, page):
+        page = max(0, page)
         self.results.clear()
-        self.info.setText("Ищу…")
+        self.info.setText("Загружаю…")
         QApplication.setOverrideCursor(Qt.WaitCursor)
         QApplication.processEvents()
         try:
-            found = search_models(text, self.key)
+            found, total = search_models(self.query.text().strip(), self.key,
+                                         self.source.currentData(), page * self.PAGE, self.PAGE)
         except Exception as e:
             self.info.setText(f"Не получилось: {e}")
             return
         finally:
             QApplication.restoreOverrideCursor()
+        self.page, self.total = page, total
         for m in found:
-            name = m.get("name") or m["air"]
-            version = m.get("version") or ""
-            arch = m.get("architecture") or ""
-            li = QListWidgetItem(f"{name} {version}   ·   {arch}   ·   {m['air']}")
-            li.setToolTip(m.get("comment") or "")
-            li.setData(Qt.UserRole, {"air": m["air"], "name": f"{name} {version}".strip()})
+            name = f"{m.get('name') or m['air']} {m.get('version') or ''}".strip()
+            provider = m.get("provider") or m.get("architecture") or ""
+            already = m["air"] in self.known
+            li = QListWidgetItem(f"{'✓ ' if already else ''}{name}   ·   {provider}   ·   {m['air']}")
+            li.setToolTip(m.get("comment") or m.get("shortDescription") or "")
+            li.setData(Qt.UserRole, {"air": m["air"], "name": name})
+            if already:
+                li.setFlags(li.flags() & ~Qt.ItemIsUserCheckable)
+                li.setForeground(QColor("#8f8aa8"))
+            else:
+                li.setFlags(li.flags() | Qt.ItemIsUserCheckable)
+                li.setCheckState(Qt.Checked if m["air"] in self.marked else Qt.Unchecked)
             self.results.addItem(li)
-        self.info.setText(f"Найдено: {len(found)}. Цену программа покажет после первой "
+        pages = max(1, -(-total // self.PAGE))
+        self.page_label.setText(f"Страница {page + 1} из {pages}   ·   всего моделей: {total}")
+        self.prev_btn.setEnabled(page > 0)
+        self.next_btn.setEnabled(page + 1 < pages)
+        self.info.setText("Отметьте галочками модели, которые хотите попробовать (можно на разных "
+                          "страницах). ✓ — уже есть в вашем списке. Цену программа покажет после первой "
                           "картинки этой моделью." if found else "Ничего не нашлось — попробуйте другое слово.")
 
+    def on_mark(self, li):
+        data = li.data(Qt.UserRole)
+        if not data:
+            return
+        if li.checkState() == Qt.Checked:
+            self.marked[data["air"]] = data["name"]
+        else:
+            self.marked.pop(data["air"], None)
+        self.setWindowTitle(f"Каталог моделей Runware — отмечено: {len(self.marked)}")
+
     def accept_choice(self):
-        li = self.results.currentItem()
-        if li:
-            self.chosen = li.data(Qt.UserRole)
-            self.accept()
+        self.chosen = [{"air": a, "name": n} for a, n in self.marked.items()]
+        if not self.chosen and self.results.currentItem():
+            data = self.results.currentItem().data(Qt.UserRole)
+            if data and data["air"] not in self.known:
+                self.chosen = [data]
+        self.accept()
+
+
+# ---------------------------------------------------------------- сравнение моделей
+class CompareWorker(QThread):
+    one_done = Signal(dict)
+    one_failed = Signal(str, str)
+    progress = Signal(str)
+    all_done = Signal()
+
+    def __init__(self, prompt, models, cfg, screen):
+        super().__init__()
+        self.prompt, self.models, self.cfg, self.screen = prompt, models, dict(cfg), screen
+
+    def run(self):
+        import io
+        import time
+        sw, sh = self.screen
+        gw, gh = generation_size(sw, sh)
+        for n, (air, name) in enumerate(self.models, 1):
+            self.progress.emit(f"Рисует {name}… ({n} из {len(self.models)})")
+            cfg = dict(self.cfg, runware_model=air)
+            prompt = self.prompt
+            if (cfg.get("claude_key") and not understands_any_language(air) and has_cyrillic(prompt)):
+                prompt = improve_prompt(prompt, cfg)
+            started = time.time()
+            try:
+                raw, cost, size_used = generate_image(f"{prompt}, {WALLPAPER_SUFFIX}", gw, gh, cfg)
+                with Image.open(io.BytesIO(raw)) as im:
+                    fitted = ImageOps.fit(im.convert("RGB"), (sw, sh), Image.LANCZOS)
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                fname = f"cmp_{stamp}_{uuid.uuid4().hex[:6]}"
+                fitted.save(GALLERY_DIR / f"{fname}.jpg", quality=95)
+                thumb = fitted.copy()
+                thumb.thumbnail((360, 360))
+                thumb.save(GALLERY_DIR / f"{fname}_thumb.jpg", quality=85)
+                self.one_done.emit({
+                    "file": f"{fname}.jpg", "thumb": f"{fname}_thumb.jpg", "prompt": self.prompt,
+                    "style": "Сравнение", "model": air, "model_name": name, "cost": cost,
+                    "size_used": size_used, "seconds": round(time.time() - started),
+                    "created": datetime.now().isoformat(timespec="seconds"), "favorite": False,
+                })
+            except Exception as e:
+                log(f"Сравнение: {air} — ошибка {e}")
+                self.one_failed.emit(name, str(e))
+        self.all_done.emit()
 
 
 class MainWindow(QMainWindow):
@@ -1068,6 +1183,7 @@ class MainWindow(QMainWindow):
         tabs.addTab(self.build_gallery_tab(), "🖼 Галерея")
         tabs.addTab(self.build_carousel_tab(), "🔄 Карусель")
         tabs.addTab(self.build_frame_tab(), "🔲 Рамка")
+        tabs.addTab(self.build_compare_tab(), "⚖ Сравнить")
         self.settings_page = self.build_settings_tab()
         tabs.addTab(self.settings_page, "⚙ Настройки")
         tabs.currentChanged.connect(lambda i: tabs.widget(i) is not self.settings_page
@@ -1236,6 +1352,7 @@ class MainWindow(QMainWindow):
         self.model_combo.setCurrentIndex(max(idx, 0))
         self.model_combo.blockSignals(False)
         self.spent_label.setText(f"Потрачено всего: ${float(self.cfg.get('spent_total', 0)):.2f}")
+        self.fill_compare_models()
 
     def on_model_chosen(self, index):
         self.set_cfg("runware_model", self.model_combo.itemData(index))
@@ -1929,7 +2046,7 @@ class MainWindow(QMainWindow):
         form.addRow("Ключ Runware:", self.runware_edit)
 
         models_row = QHBoxLayout()
-        find_btn = QPushButton("🔍 Найти модели в каталоге Runware")
+        find_btn = QPushButton("📚 Каталог моделей Runware")
         find_btn.clicked.connect(self.open_model_search)
         models_row.addWidget(find_btn)
         self.add_id_edit = QLineEdit()
@@ -2100,11 +2217,12 @@ class MainWindow(QMainWindow):
         if not key:
             QMessageBox.warning(self, APP_NAME, "Сначала вставьте ключ Runware.")
             return
-        dlg = ModelSearchDialog(self, key)
+        dlg = ModelSearchDialog(self, key, [m["air"] for m in self.all_models()])
         if dlg.exec() and dlg.chosen:
-            self.add_my_model(dlg.chosen["air"], dlg.chosen["name"])
-            QMessageBox.information(self, APP_NAME,
-                                    f"Модель «{dlg.chosen['name']}» добавлена и выбрана.")
+            for m in dlg.chosen:
+                self.add_my_model(m["air"], m["name"])
+            names = "\n".join(f"• {m['name']}" for m in dlg.chosen)
+            QMessageBox.information(self, APP_NAME, f"Добавлено в список «Нейросеть»:\n{names}")
 
     def finish_save(self, problem):
         if problem:
@@ -2273,6 +2391,117 @@ class MainWindow(QMainWindow):
                     self.fr_color_group.buttonClicked):
             sig.connect(lambda *_: self.on_frame_changed())
         return w
+
+    # ------------------------------------------------ вкладка «Сравнить»
+    def build_compare_tab(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(20, 20, 20, 20)
+        title = QLabel("Сравнить нейросети на одном запросе")
+        title.setObjectName("title")
+        lay.addWidget(title)
+        hint = QLabel("Отметьте 2–6 моделей — каждая нарисует картинку по одному и тому же запросу. "
+                      "Под каждой будет цена и время. Все картинки попадут в галерею.")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+        self.cmp_prompt = QTextEdit()
+        self.cmp_prompt.setFixedHeight(70)
+        self.cmp_prompt.setPlaceholderText("Например: тропический остров на закате, дом у моря с пирсом")
+        lay.addWidget(self.cmp_prompt)
+        row = QHBoxLayout()
+        self.cmp_models = QListWidget()
+        self.cmp_models.setFixedWidth(430)
+        self.cmp_models.setWordWrap(True)
+        self.cmp_models.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.cmp_models.setSpacing(3)
+        row.addWidget(self.cmp_models)
+        self.cmp_results = QListWidget()
+        self.cmp_results.setViewMode(QListWidget.IconMode)
+        self.cmp_results.setIconSize(QSize(300, 170))
+        self.cmp_results.setGridSize(QSize(320, 240))
+        self.cmp_results.setResizeMode(QListWidget.Adjust)
+        self.cmp_results.setMovement(QListWidget.Static)
+        self.cmp_results.setWordWrap(True)
+        self.cmp_results.itemDoubleClicked.connect(lambda li: self.apply_wallpaper(li.data(Qt.UserRole)))
+        self.cmp_results.setToolTip("Двойной щелчок — поставить на рабочий стол")
+        row.addWidget(self.cmp_results, 1)
+        lay.addLayout(row, 1)
+        self.cmp_status = QLabel("")
+        self.cmp_status.setObjectName("hint")
+        lay.addWidget(self.cmp_status)
+        self.cmp_btn = QPushButton("⚖ Сравнить")
+        self.cmp_btn.setObjectName("primary")
+        self.cmp_btn.clicked.connect(self.run_compare)
+        lay.addWidget(self.cmp_btn)
+        self.cmp_worker = None
+        self.fill_compare_models()
+        return w
+
+    def fill_compare_models(self):
+        if not hasattr(self, "cmp_models"):
+            return
+        checked = {self.cmp_models.item(i).data(Qt.UserRole)
+                   for i in range(self.cmp_models.count())
+                   if self.cmp_models.item(i).checkState() == Qt.Checked}
+        self.cmp_models.clear()
+        for m in self.all_models():
+            li = QListWidgetItem(f"{m['name']}\n{self.price_text(m)}")
+            li.setData(Qt.UserRole, m["air"])
+            li.setData(Qt.UserRole + 1, m["name"])
+            li.setFlags(li.flags() | Qt.ItemIsUserCheckable)
+            li.setCheckState(Qt.Checked if m["air"] in checked else Qt.Unchecked)
+            self.cmp_models.addItem(li)
+
+    def run_compare(self):
+        if self.cmp_worker and self.cmp_worker.isRunning():
+            return
+        prompt = self.cmp_prompt.toPlainText().strip()
+        models = [(self.cmp_models.item(i).data(Qt.UserRole), self.cmp_models.item(i).data(Qt.UserRole + 1))
+                  for i in range(self.cmp_models.count())
+                  if self.cmp_models.item(i).checkState() == Qt.Checked]
+        if not prompt:
+            self.cmp_status.setText("Напишите запрос.")
+            return
+        if len(models) < 2:
+            self.cmp_status.setText("Отметьте хотя бы две модели слева.")
+            return
+        if not self.cfg.get("runware_key"):
+            self.cmp_status.setText("Сначала вставьте ключ Runware в Настройках.")
+            return
+        self.cmp_results.clear()
+        self.cmp_btn.setEnabled(False)
+        self.cmp_worker = CompareWorker(prompt, models[:6], self.cfg, screen_size())
+        self.cmp_worker.progress.connect(self.cmp_status.setText)
+        self.cmp_worker.one_done.connect(self.on_compare_result)
+        self.cmp_worker.one_failed.connect(
+            lambda name, err: self.cmp_results.addItem(QListWidgetItem(f"❌ {name}\n{err[:80]}")))
+        self.cmp_worker.all_done.connect(self.on_compare_done)
+        self.cmp_worker.start()
+
+    def on_compare_result(self, item):
+        model = item.get("model")
+        size_used = item.pop("size_used", None)
+        if model and size_used:
+            self.cfg.setdefault("model_sizes", {})[model] = size_used
+        cost = item.get("cost")
+        if model and isinstance(cost, (int, float)):
+            self.cfg.setdefault("model_costs", {})[model] = cost
+            self.cfg["spent_total"] = float(self.cfg.get("spent_total", 0)) + cost
+        self.store.save_config()
+        self.store.add_image(item)
+        price = f"${cost:.4f}" if isinstance(cost, (int, float)) else "цена неизвестна"
+        li = QListWidgetItem(QIcon(str(GALLERY_DIR / item["thumb"])),
+                             f"{item.get('model_name', model)}\n{price} · {item.get('seconds', '?')} сек")
+        li.setData(Qt.UserRole, item)
+        self.cmp_results.addItem(li)
+
+    def on_compare_done(self):
+        self.cmp_btn.setEnabled(True)
+        self.cmp_status.setText("Готово. Двойной щелчок по картинке — поставить на рабочий стол. "
+                                "Все картинки сохранены в галерее.")
+        self.refresh_gallery()
+        self.fill_model_combo()
 
     def pick_frame_color(self):
         color = QColorDialog.getColor(QColor(self.cfg.get("frame_color", "#6fa8dc")), self, "Цвет рамки")
