@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
                                QTextEdit, QVBoxLayout, QWidget)
 
 APP_NAME = "DreamDesk"
-APP_VERSION = "0.6"
+APP_VERSION = "0.7"
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
 GALLERY_DIR = DATA_DIR / "gallery"
@@ -518,6 +518,8 @@ QListWidget::item:selected { background: #3a2f6a; border-radius: 8px; }
 QLabel#hint { color: #8f8aa8; font-size: 12px; }
 QLabel#title { font-size: 22px; font-weight: bold; }
 QCheckBox::indicator { width: 18px; height: 18px; }
+QToolTip { background: #2a2540; color: #e8e6f0; border: 1px solid #4a4370;
+           border-radius: 6px; padding: 5px 8px; font-size: 12px; }
 """
 
 
@@ -587,8 +589,23 @@ MODELS_DIR = DATA_DIR / "models"
 _whisper_cache = {}
 
 
+WHISPER_MB = {"base": 145, "small": 485}
+
+
 def whisper_downloaded(size):
-    return any(MODELS_DIR.glob(f"*faster-whisper-{size}*"))
+    return any(MODELS_DIR.glob(f"*faster-whisper-{size}/snapshots/*/model.bin"))
+
+
+def models_dir_mb():
+    total = 0
+    if MODELS_DIR.exists():
+        for f in MODELS_DIR.rglob("*"):
+            try:
+                if f.is_file():
+                    total += f.stat().st_size
+            except OSError:
+                pass
+    return total / 1024 / 1024
 
 
 def transcribe_local(wav_bytes, size, progress=None):
@@ -750,8 +767,8 @@ class MainWindow(QMainWindow):
         prompt_row.addWidget(self.prompt_edit, 1)
         self.mic_btn = QPushButton("🎤")
         self.mic_btn.setFixedSize(80, 80)
-        self.mic_btn.setStyleSheet("font-size: 30px;")
-        self.mic_btn.setToolTip("Надиктовать запрос голосом. Нажмите, говорите, нажмите ещё раз.")
+        self.mic_btn.setStyleSheet("QPushButton { font-size: 30px; }")
+        self.mic_btn.setToolTip("Надиктовать запрос голосом: нажмите, говорите, нажмите ещё раз")
         self.mic_btn.clicked.connect(self.toggle_recording)
         prompt_row.addWidget(self.mic_btn)
         lay.addLayout(prompt_row)
@@ -761,6 +778,11 @@ class MainWindow(QMainWindow):
         self.record_timer = QTimer(self)
         self.record_timer.timeout.connect(self.record_tick)
         self.stt_worker = None
+        self.stt_busy = False
+        self.stt_seconds = 0
+        self.stt_downloading = False
+        self.stt_timer = QTimer(self)
+        self.stt_timer.timeout.connect(self.stt_tick)
 
         style_row = QHBoxLayout()
         style_row.addWidget(QLabel("Стиль:"))
@@ -884,7 +906,12 @@ class MainWindow(QMainWindow):
         if self.recording:
             self.finish_recording()
             return
+        if self.stt_busy:
+            self.cancel_stt()
+            return
         if self.stt_worker and self.stt_worker.isRunning():
+            self.status_label.setText("Подождите — модель распознавания ещё скачивается "
+                                      f"({models_dir_mb():.0f} из ~{WHISPER_MB.get(self.cfg.get('whisper_size', 'small'), 485)} МБ).")
             return
         if self.cfg.get("stt_mode") == "elevenlabs" and not self.cfg.get("elevenlabs_key"):
             QMessageBox.information(self, APP_NAME,
@@ -900,7 +927,8 @@ class MainWindow(QMainWindow):
         self.recording = True
         self.record_seconds = 0
         self.mic_btn.setText("⏹")
-        self.mic_btn.setStyleSheet("font-size: 30px; background:#c62f4a; border-color:#ff5c7a;")
+        self.mic_btn.setToolTip("Закончить запись")
+        self.mic_btn.setStyleSheet("QPushButton { font-size: 30px; background:#c62f4a; border-color:#ff5c7a; }")
         self.status_label.setText("🔴 Говорите… Нажмите ⏹, когда закончите.")
         self.record_timer.start(1000)
 
@@ -914,22 +942,57 @@ class MainWindow(QMainWindow):
         self.record_timer.stop()
         self.recording = False
         wav = self.recorder.stop()
-        self.mic_btn.setText("⏳")
-        self.mic_btn.setEnabled(False)
-        self.mic_btn.setStyleSheet("font-size: 30px;")
+        self.mic_btn.setText("✖")
+        self.mic_btn.setToolTip("Отменить распознавание")
+        self.mic_btn.setStyleSheet("QPushButton { font-size: 30px; }")
         if len(wav) < 16000:  # меньше полсекунды
             self.reset_mic()
             self.status_label.setText("Ничего не записалось — попробуйте ещё раз.")
             return
-        self.status_label.setText("Распознаю речь…")
-        self.stt_worker = TranscribeWorker(wav, self.cfg)
-        self.stt_worker.progress.connect(self.status_label.setText)
-        self.stt_worker.done.connect(self.on_transcribed)
-        self.stt_worker.failed.connect(lambda m: (self.reset_mic(),
-                                                  self.status_label.setText(f"Голос: {m}")))
-        self.stt_worker.start()
+        local = self.cfg.get("stt_mode", "local") == "local"
+        self.stt_downloading = local and not whisper_downloaded(self.cfg.get("whisper_size", "small"))
+        self.stt_busy = True
+        self.stt_seconds = 0
+        self.stt_tick()
+        self.stt_timer.start(1000)
+        worker = TranscribeWorker(wav, self.cfg)
+        worker.done.connect(lambda text, w=worker: self.on_transcribed(text, w))
+        worker.failed.connect(lambda m, w=worker: self.on_stt_failed(m, w))
+        self.stt_worker = worker
+        worker.start()
 
-    def on_transcribed(self, text):
+    def stt_tick(self):
+        self.stt_seconds += 1
+        size = self.cfg.get("whisper_size", "small")
+        if self.stt_downloading and not whisper_downloaded(size):
+            self.status_label.setText(
+                f"⬇ Скачиваю модель распознавания: {models_dir_mb():.0f} из ~{WHISPER_MB.get(size, 485)} МБ "
+                "(только в первый раз). Нажмите ✖, чтобы отменить.")
+        else:
+            self.status_label.setText(f"Распознаю речь… {self.stt_seconds} сек. Нажмите ✖, чтобы отменить.")
+
+    def cancel_stt(self):
+        self.stt_busy = False
+        self.stt_timer.stop()
+        self.reset_mic()
+        if self.stt_downloading:
+            self.status_label.setText("Отменено. Модель докачается в фоне — потом 🎤 будет работать сразу.")
+        else:
+            self.status_label.setText("Отменено.")
+
+    def on_stt_failed(self, message, worker):
+        if worker is not self.stt_worker or not self.stt_busy:
+            return
+        self.stt_busy = False
+        self.stt_timer.stop()
+        self.reset_mic()
+        self.status_label.setText(f"Голос: {message}")
+
+    def on_transcribed(self, text, worker=None):
+        if worker is not self.stt_worker or not self.stt_busy:
+            return  # пользователь отменил
+        self.stt_busy = False
+        self.stt_timer.stop()
         self.reset_mic()
         if not text:
             self.status_label.setText("Не удалось разобрать слова — попробуйте ещё раз.")
@@ -939,9 +1002,10 @@ class MainWindow(QMainWindow):
         self.status_label.setText("✅ Текст добавлен. Можно поправить руками или надиктовать ещё.")
 
     def reset_mic(self):
+        self.mic_btn.setToolTip("Надиктовать запрос голосом: нажмите, говорите, нажмите ещё раз")
         self.mic_btn.setText("🎤")
         self.mic_btn.setEnabled(True)
-        self.mic_btn.setStyleSheet("font-size: 30px;")
+        self.mic_btn.setStyleSheet("QPushButton { font-size: 30px; }")
 
     # ---- фото для нейросети
     def pick_refs(self):

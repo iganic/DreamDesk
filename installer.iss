@@ -1,5 +1,5 @@
 ﻿#define MyAppName "DreamDesk"
-#define MyAppVersion "0.6"
+#define MyAppVersion "0.7"
 #define MyAppExe "DreamDesk.exe"
 
 [Setup]
