@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
                                QTextEdit, QVBoxLayout, QWidget)
 
 APP_NAME = "DreamDesk"
-APP_VERSION = "0.9.6"
+APP_VERSION = "0.9.7"
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
 GALLERY_DIR = DATA_DIR / "gallery"
@@ -60,6 +60,8 @@ MODEL_CATALOG = [
     {"air": "runware:101@1", "name": "FLUX dev — хорошее качество", "price": ""},
     {"air": "google:nano-banana@2.1", "name": "Nano Banana 2.1 (Google) — понимает сложные сюжеты",
      "price": "$0.034 (1K) · $0.050 (2K)"},
+    {"air": "xai:grok-imagine@image", "name": "Grok Imagine (xAI) — дёшево, хорошо понимает запросы",
+     "price": "≈ $0.02"},
     {"air": "google:4@2", "name": "Nano Banana Pro (Google)", "price": ""},
     {"air": "google:2@1", "name": "Imagen 4 (Google)", "price": ""},
 ]
@@ -337,7 +339,8 @@ VISION_BOARD_TEMPLATE = (
 
 
 def understands_any_language(model):
-    return (model or "").startswith("google:")
+    """Модели, которые понимают русский/украинский и умеют работать с фото-образцами."""
+    return (model or "").startswith(("google:", "xai:"))
 
 
 def upload_reference(path, key):
