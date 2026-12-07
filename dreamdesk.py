@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
                                QTextEdit, QVBoxLayout, QWidget)
 
 APP_NAME = "DreamDesk"
-APP_VERSION = "0.9.4"
+APP_VERSION = "0.9.5"
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
 GALLERY_DIR = DATA_DIR / "gallery"
@@ -461,6 +461,95 @@ def apply_frame(img, cfg):
                                                outline=(255, 255, 255, 110), width=max(2, w // 900))
         result = Image.alpha_composite(result, line)
     return result.convert("RGB")
+
+
+def desktop_icon_rects():
+    """Где стоят значки на рабочем столе Windows: список прямоугольников (л, в, п, н)
+    в пикселях экрана. Если узнать не удалось — пустой список."""
+    if not IS_WINDOWS:
+        return []
+    from ctypes import wintypes
+    user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+    user32.FindWindowW.restype = wintypes.HWND
+    user32.FindWindowExW.restype = wintypes.HWND
+    user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.SendMessageW.restype = ctypes.c_ssize_t
+    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.VirtualAllocEx.restype = ctypes.c_void_p
+    kernel32.VirtualAllocEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t,
+                                        wintypes.DWORD, wintypes.DWORD]
+    kernel32.VirtualFreeEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD]
+    kernel32.WriteProcessMemory.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+                                            ctypes.c_size_t, ctypes.c_void_p]
+    kernel32.ReadProcessMemory.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+                                           ctypes.c_size_t, ctypes.c_void_p]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    # список значков живёт в окне SysListView32 внутри Progman или одного из WorkerW
+    defview = user32.FindWindowExW(user32.FindWindowW("Progman", None), None, "SHELLDLL_DefView", None)
+    if not defview:
+        worker = None
+        while True:
+            worker = user32.FindWindowExW(None, worker, "WorkerW", None)
+            if not worker:
+                break
+            defview = user32.FindWindowExW(worker, None, "SHELLDLL_DefView", None)
+            if defview:
+                break
+    if not defview:
+        return []
+    listview = user32.FindWindowExW(defview, None, "SysListView32", None)
+    if not listview:
+        return []
+    count = user32.SendMessageW(listview, 0x1004, 0, 0)  # LVM_GETITEMCOUNT
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(listview, ctypes.byref(pid))
+    proc = kernel32.OpenProcess(0x0438, False, pid.value)
+    if not proc:
+        return []
+    rects = []
+    remote = kernel32.VirtualAllocEx(proc, None, ctypes.sizeof(wintypes.RECT), 0x3000, 0x04)
+    try:
+        for i in range(min(count, 500)):
+            rect = wintypes.RECT(0, 0, 0, 0)  # left = LVIR_BOUNDS
+            kernel32.WriteProcessMemory(proc, remote, ctypes.byref(rect), ctypes.sizeof(rect), None)
+            if user32.SendMessageW(listview, 0x100E, i, remote):  # LVM_GETITEMRECT
+                kernel32.ReadProcessMemory(proc, remote, ctypes.byref(rect), ctypes.sizeof(rect), None)
+                if rect.right > rect.left and rect.bottom > rect.top:
+                    rects.append((rect.left, rect.top, rect.right, rect.bottom))
+    finally:
+        kernel32.VirtualFreeEx(proc, remote, 0, 0x8000)
+        kernel32.CloseHandle(proc)
+    return rects
+
+
+def fit_frame_to_icons(rects, screen):
+    """Подбирает ширину каждой стороны рамки (в %) так, чтобы закрыть все значки."""
+    import math
+    w, h = screen
+    need = {"frame_left": 0, "frame_right": 0, "frame_top": 0, "frame_bottom": 0}
+    for l, t, r, b in rects:
+        dist = {"frame_left": l, "frame_right": w - r, "frame_top": t, "frame_bottom": h - b}
+        side = min(dist, key=dist.get)
+        size = {"frame_left": r, "frame_right": w - l, "frame_top": b, "frame_bottom": h - t}[side]
+        base = w if side in ("frame_left", "frame_right") else h
+        need[side] = max(need[side], math.ceil(size / base * 100) + 1)
+    return need
+
+
+def draw_icon_marks(img, rects, screen):
+    """Рисует в предпросмотре места значков — полупрозрачные прямоугольники."""
+    if not rects:
+        return img
+    sw, sh = screen
+    kx, ky = img.width / sw, img.height / sh
+    over = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(over)
+    for l, t, r, b in rects:
+        box = (l * kx + 2, t * ky + 2, r * kx - 2, b * ky - 2)
+        d.rounded_rectangle(box, radius=4, fill=(255, 255, 255, 70), outline=(255, 214, 90, 255), width=2)
+    return Image.alpha_composite(img.convert("RGBA"), over).convert("RGB")
 
 
 # ---------------------------------------------------------------- «отдалить»
@@ -2124,10 +2213,21 @@ class MainWindow(QMainWindow):
             row.addWidget(value)
             form.addRow(f"{label}:", row)
             self.fr_sides[key] = sl
-        same = QPushButton("↔ Сделать все стороны как «Слева»")
+        same = QPushButton("↔ Все стороны как «Слева»")
         same.clicked.connect(lambda: [sl.setValue(self.fr_sides["frame_left"].value())
                                       for k, sl in self.fr_sides.items() if k != "frame_left"])
-        form.addRow("", same)
+        auto = QPushButton("🎯 Подобрать по моим значкам")
+        auto.setToolTip("Программа сама выставит ширину каждой стороны так, чтобы закрыть все значки")
+        auto.clicked.connect(self.auto_fit_frame)
+        refresh = QPushButton("🔄 Обновить значки")
+        refresh.setToolTip("Если вы переставили значки на рабочем столе")
+        refresh.clicked.connect(lambda: self.load_icon_rects(force=True))
+        btns = QHBoxLayout()
+        for b in (auto, same, refresh):
+            btns.addWidget(b)
+        btns.addStretch()
+        form.addRow("", btns)
+        self.icon_rects = None
         self.fr_opacity = slider(10, 90, self.cfg.get("frame_opacity", 45))
         form.addRow("Прозрачность:", self.fr_opacity)
         self.fr_blur = QCheckBox("Размыть картинку под рамкой (эффект матового стекла)")
@@ -2190,6 +2290,7 @@ class MainWindow(QMainWindow):
             img = ImageOps.fit(im.convert("RGB"), (sw, sh), Image.LANCZOS)
         if self.cfg.get("frame_enabled"):
             img = apply_frame(img, self.cfg)
+        img = draw_icon_marks(img, self.load_icon_rects(), (sw, sh))
         img.thumbnail((900, 500))
         import io
         buf = io.BytesIO()
@@ -2197,6 +2298,29 @@ class MainWindow(QMainWindow):
         pm = QPixmap()
         pm.loadFromData(buf.getvalue())
         self.fr_preview.setPixmap(pm.scaled(self.fr_preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def load_icon_rects(self, force=False):
+        if self.icon_rects is None or force:
+            try:
+                self.icon_rects = desktop_icon_rects()
+                log(f"Значков на рабочем столе найдено: {len(self.icon_rects)}")
+            except Exception as e:
+                log(f"Не удалось узнать положение значков: {e}")
+                self.icon_rects = []
+            if force:
+                self.update_frame_preview()
+        return self.icon_rects
+
+    def auto_fit_frame(self):
+        rects = self.load_icon_rects(force=True)
+        if not rects:
+            QMessageBox.information(self, APP_NAME, "Не удалось определить, где стоят значки. "
+                                    "Подберите ширину ползунками.")
+            return
+        for key, value in fit_frame_to_icons(rects, screen_size()).items():
+            self.fr_sides[key].setValue(min(value, self.fr_sides[key].maximum()))
+        if not self.fr_enabled.isChecked():
+            self.fr_enabled.setChecked(True)
 
     def apply_frame_now(self):
         current = self.cfg.get("current_file")
