@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
                                QTextEdit, QVBoxLayout, QWidget)
 
 APP_NAME = "DreamDesk"
-APP_VERSION = "0.9"
+APP_VERSION = "0.9.1"
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
 GALLERY_DIR = DATA_DIR / "gallery"
@@ -455,38 +455,35 @@ def apply_frame(img, cfg):
 
 # ---------------------------------------------------------------- «отдалить»
 ZOOM_LEVELS = {"Немного (75%)": 0.75, "Средне (60%)": 0.60, "Сильно (45%)": 0.45}
+OUTPAINT_MODEL = "bfl:flux@outpainting"   # специальная модель Runware: только достраивает края
 
 
-def make_outpaint_canvas(src, screen, scale):
-    """Картинка уменьшается и ставится в центр, вокруг — размытая подложка."""
+def r64(v):
+    return max(0, int(round(v / 64.0)) * 64)
+
+
+def outpaint_plan(scale, screen):
+    """Размер исходника и сколько пикселей дорисовать с каждой стороны,
+    чтобы картинка оказалась в центре и итог был в пропорциях экрана."""
     sw, sh = screen
-    with Image.open(src) as im:
-        im = im.convert("RGB")
-        backdrop = ImageOps.fit(im, (sw, sh), Image.LANCZOS).filter(ImageFilter.GaussianBlur(40))
-        small = ImageOps.fit(im, (int(sw * scale), int(sh * scale)), Image.LANCZOS)
-    box = ((sw - small.width) // 2, (sh - small.height) // 2)
-    canvas = backdrop.copy()
-    canvas.paste(small, box)
-    return canvas, small, box
+    src_w = 1024
+    src_h = r64(src_w * sh / sw) or 576
+    side = r64((src_w / scale - src_w) / 2)
+    final_w = src_w + 2 * side
+    top = r64((final_w * sh / sw - src_h) / 2)
+    return (src_w, src_h), {"left": side, "right": side, "top": top, "bottom": top}
 
 
-def paste_back(result, small, box):
-    """Возвращает исходную картинку в центр пиксель в пиксель, с мягким краем."""
-    feather = max(8, int(min(small.size) * 0.05))
-    mask = Image.new("L", small.size, 0)
-    ImageDraw.Draw(mask).rectangle((feather, feather, small.width - feather, small.height - feather), fill=255)
+def paste_back(result, original, box_size, box_pos):
+    """Возвращает исходную картинку в центр в полном качестве, с мягким краем."""
+    small = original.resize(box_size, Image.LANCZOS)
+    feather = max(6, int(min(box_size) * 0.03))
+    mask = Image.new("L", box_size, 0)
+    ImageDraw.Draw(mask).rectangle((feather, feather, box_size[0] - feather, box_size[1] - feather), fill=255)
     mask = mask.filter(ImageFilter.GaussianBlur(feather / 2))
     out = result.copy()
-    out.paste(small, box, mask)
+    out.paste(small, box_pos, mask)
     return out
-
-
-OUTPAINT_PROMPT = (
-    "The central part of this image is a sharp photo; around it is a blurry placeholder border. "
-    "Replace the blurry border with a detailed, sharp, photorealistic continuation of the same scene, "
-    "so the whole picture looks like one seamless wide-angle photograph taken from further away. "
-    "Keep the central photo exactly as it is: same people, faces, car, colors and lighting. "
-    "No frames, no borders, no text.")
 
 
 class OutpaintWorker(QThread):
@@ -501,21 +498,48 @@ class OutpaintWorker(QThread):
 
     def run(self):
         try:
-            src = GALLERY_DIR / self.item["file"]
-            sw, sh = self.screen
-            canvas, small, box = make_outpaint_canvas(src, self.screen, self.scale)
-            tmp = DATA_DIR / "outpaint_canvas.jpg"
-            canvas.save(tmp, quality=92)
-            self.progress.emit("Загружаю картинку…")
-            ref = upload_reference(tmp, self.cfg["runware_key"])
-            prompt = OUTPAINT_PROMPT + (f" Around the photo add: {self.extra}." if self.extra else "")
-            gw, gh = generation_size(sw, sh)
-            self.progress.emit("Дорисовываю края… (обычно 20–60 секунд)")
-            raw, cost, size_used = generate_image(prompt, gw, gh, self.cfg, [ref])
             import io
-            with Image.open(io.BytesIO(raw)) as im:
-                result = ImageOps.fit(im.convert("RGB"), (sw, sh), Image.LANCZOS)
-            final = paste_back(result, small, box)
+            sw, sh = self.screen
+            with Image.open(GALLERY_DIR / self.item["file"]) as im:
+                original = ImageOps.fit(im.convert("RGB"), (sw, sh), Image.LANCZOS)
+            (src_w, src_h), ext = outpaint_plan(self.scale, self.screen)
+            src = original.resize((src_w, src_h), Image.LANCZOS)
+            tmp = DATA_DIR / "outpaint_source.jpg"
+            src.save(tmp, quality=95)
+            self.progress.emit("Загружаю картинку…")
+            url = upload_reference(tmp, self.cfg["runware_key"])
+            prompt = "seamless natural continuation of the same scene, photorealistic, same lighting"
+            if self.extra:
+                prompt = f"{self.extra}, " + prompt
+            task = {
+                "taskType": "imageInference", "taskUUID": str(uuid.uuid4()),
+                "model": OUTPAINT_MODEL, "positivePrompt": prompt,
+                "inputs": {"image": url}, "outpaint": ext,
+                "settings": {"autoCrop": False},
+                "numberResults": 1, "outputType": "URL", "outputFormat": "JPG", "includeCost": True,
+            }
+            self.progress.emit("Дорисовываю края… (обычно 20–60 секунд)")
+            log(f"Отдалить: исходник {src_w}x{src_h}, края {ext}")
+            items = runware_request([task], self.cfg["runware_key"])
+            if not items or not items[0].get("imageURL"):
+                raise RuntimeError("Нейросеть не вернула картинку. Попробуйте ещё раз.")
+            img = requests.get(items[0]["imageURL"], timeout=120)
+            img.raise_for_status()
+            with Image.open(io.BytesIO(img.content)) as im:
+                out = im.convert("RGB")
+            full_w = src_w + ext["left"] + ext["right"]
+            full_h = src_h + ext["top"] + ext["bottom"]
+            if out.size != (full_w, full_h):
+                out = out.resize((full_w, full_h), Image.LANCZOS)
+            # переводим в размер экрана и возвращаем оригинал в центр в полном качестве
+            fitted = ImageOps.fit(out, (sw, sh), Image.LANCZOS)
+            # точная геометрия после ImageOps.fit (обрезка по центру)
+            scale_fit = max(sw / full_w, sh / full_h)
+            crop_x = (full_w * scale_fit - sw) / 2
+            crop_y = (full_h * scale_fit - sh) / 2
+            box_size = (int(src_w * scale_fit), int(src_h * scale_fit))
+            box_pos = (int(ext["left"] * scale_fit - crop_x), int(ext["top"] * scale_fit - crop_y))
+            final = paste_back(fitted, original, box_size, box_pos)
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             name = f"zoom_{stamp}_{uuid.uuid4().hex[:6]}"
             final.save(GALLERY_DIR / f"{name}.jpg", quality=95)
@@ -526,7 +550,7 @@ class OutpaintWorker(QThread):
                 "file": f"{name}.jpg", "thumb": f"{name}_thumb.jpg",
                 "prompt": "Отдалено: " + self.item.get("prompt", "")[:60],
                 "style": "Отдалить", "source": "outpaint",
-                "model": self.cfg.get("runware_model"), "cost": cost, "size_used": size_used,
+                "model": OUTPAINT_MODEL, "cost": items[0].get("cost"),
                 "created": datetime.now().isoformat(timespec="seconds"), "favorite": False,
             })
         except Exception as e:
@@ -1355,8 +1379,8 @@ class MainWindow(QMainWindow):
         dlg = QDialog(self)
         dlg.setWindowTitle("Отдалить картинку")
         lay = QVBoxLayout(dlg)
-        info = QLabel("Картинка уменьшится и встанет точно в центр, а нейросеть дорисует края.\n"
-                      "Центр (лица, машина) останется точно таким же, как был.")
+        info = QLabel("Картинка уменьшится и встанет точно в центр, а специальная нейросеть "
+                      "дорисует вокруг неё края.\nЦентр (лица, машина) останется точно таким же, как был.")
         info.setWordWrap(True)
         lay.addWidget(info)
         form = QFormLayout()
@@ -1379,8 +1403,6 @@ class MainWindow(QMainWindow):
         if not self.cfg.get("runware_key"):
             QMessageBox.warning(self, APP_NAME, "Сначала вставьте ключ Runware во вкладке «Настройки».")
             return
-        if not understands_any_language(self.cfg.get("runware_model")):
-            self.select_model(PHOTO_MODEL)
         self.tabs.setCurrentIndex(0)
         self.carousel_job = False
         self.create_btn.setEnabled(False)
