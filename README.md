@@ -1,48 +1,84 @@
-# DreamDesk ✨
+<p align="center">
+  <img src="docs/icon.png" width="72" alt="DreamDesk icon">
+</p>
 
-**Обои вашей мечты — по одному запросу.**
-DreamDesk — бесплатная программа для Windows 10/11: опишите словами, какие обои хотите,
-и нейросеть нарисует их под размер вашего экрана и сама поставит на рабочий стол.
+<h1 align="center">DreamDesk</h1>
 
-## Возможности
+<p align="center">
+  <b>The wallpaper of your dreams, from one sentence.</b><br>
+  Describe it by text or voice. DreamDesk draws it for your screen and sets it on your Windows desktop.
+</p>
 
-- 🎨 **Создание обоев по описанию** — на русском, украинском или английском
-- 🖌 **Стили одной кнопкой** — 3D, Космос, Природа, Эзотерика, Фэнтези, Минимализм
-- 🖼 **Галерея** всех созданных обоев и ❤ избранное
-- 🔄 **Карусель** — обои меняются сами: каждые N часов, дней или недель
-- 📴 **Работает и без интернета** — карусель берёт обои из галереи
-- 🕐 Тихо живёт значком возле часов, запускается вместе с Windows
+<p align="center">
+  <a href="../../releases/latest"><b>⬇ Download for Windows</b></a> ·
+  <a href="README.ru.md">Русский</a> ·
+  <a href="README.uk.md">Українська</a>
+</p>
 
-## Как установить
+<p align="center">
+  <img src="docs/screenshots/en_create.png" width="820" alt="DreamDesk main screen">
+</p>
 
-1. Откройте раздел **[Releases](../../releases)** справа на этой странице.
-2. Скачайте файл `DreamDesk_Setup_X.X.exe` и запустите его.
-3. Если Windows покажет окно SmartScreen — нажмите «Подробнее» → «Выполнить в любом случае»
-   (программа бесплатная и без платной цифровой подписи).
+## What it does
 
-## Что понадобится
+- **Wallpaper from a description.** Type or dictate what you want and pick a style (3D, Space, Nature, Esoteric, Fantasy, Minimalism). The picture is sized for your screen and set on the desktop automatically.
+- **Many AI models to choose from.** FLUX, Google Nano Banana, xAI Grok Imagine, Imagen, plus the whole [Runware](https://runware.ai) catalog, which you can browse page by page inside the app.
+- **Draw on your own computer, for free and offline.** Connect [ComfyUI](https://github.com/Comfy-Org/ComfyUI) and your graphics card does the drawing. No internet and no cost per picture.
+- **Your own photos.** Add photos as references, make a **vision board** with yourself in the center, or edit any wallpaper with words.
+- **Zoom out.** Shrink a picture into the center and let a dedicated AI paint the missing edges. The center stays pixel-for-pixel the same.
+- **Carousel.** Wallpapers change by themselves every N hours, days or weeks, from your gallery or newly created on a theme. Without internet it takes them from the gallery.
+- **Frame behind desktop icons.** A translucent frosted band along the screen edges makes icon labels easy to read. DreamDesk reads where your icons actually are and can fit the frame to them automatically.
+- **Compare models.** One prompt, several AI models side by side, with the real price and time under each picture.
+- **Voice input** that works offline (Whisper on your computer) or through ElevenLabs.
+- **Russian, Ukrainian and English** interface, chosen automatically from your Windows language.
 
-- **Ключ [Runware](https://runware.ai)** — сервис, который рисует картинки.
-  Нужно зарегистрироваться и пополнить баланс; одни обои стоят доли цента.
-- *(необязательно)* **Ключ [Claude](https://console.anthropic.com)** — тогда DreamDesk сам
-  переводит запросы и делает их подробнее, и картинки получаются лучше.
+| Gallery | Frame behind icons | Compare models |
+|---|---|---|
+| ![Gallery](docs/screenshots/en_gallery.png) | ![Frame](docs/screenshots/en_frame.png) | ![Compare](docs/screenshots/en_compare.png) |
 
-Ключи вводятся во вкладке «Настройки» и хранятся только на вашем компьютере.
+## Install
 
-## Для разработчиков
+1. Open **[Releases](../../releases/latest)** and download `DreamDesk_Setup_X.X.exe`.
+2. Run it. DreamDesk installs like a normal program, with a Start menu entry and a desktop shortcut, and can be uninstalled from Windows Settings.
+3. If Windows SmartScreen says "Windows protected your PC", click **More info**, then **Run anyway**. This appears because the app is free and has no paid code-signing certificate.
+
+On first launch, a short welcome screen helps you add a Runware key.
+
+## What you need
+
+You need one of these two options, or both:
+
+**☁ Cloud: a [Runware](https://runware.ai) key.** Sign up, top up your balance ($5 lasts a long time), create a key under **API Keys** and paste it into DreamDesk. A picture usually costs 0.4–5 cents, depending on the model.
+
+**🖥 Local: [ComfyUI](https://github.com/Comfy-Org/ComfyUI)** on your computer. It's free and works offline.
+1. Download the Windows portable build from the [ComfyUI releases](https://github.com/Comfy-Org/ComfyUI/releases/latest). For older NVIDIA cards (GTX 10xx), take the `…nvidia_cu126.7z` build.
+2. Put a model (`.safetensors`) into `ComfyUI\models\checkpoints`. A light one to start with is [DreamShaper 8 LCM](https://huggingface.co/Lykon/DreamShaper/resolve/main/DreamShaper8_LCM.safetensors) (2 GB, draws in 6 steps).
+3. Start ComfyUI (`run_nvidia_gpu.bat`), then in DreamDesk go to **Settings → Connect ComfyUI**. Its models appear in the AI model list marked 🖥.
+
+Optional:
+- A **Claude** key: DreamDesk translates and expands short prompts before sending them to FLUX.
+- An **ElevenLabs** key: an alternative to offline voice recognition.
+
+## Money and privacy
+
+- **Spending limit.** The default is $3 per month, and you can change it. The button shows the expected price before you create anything, and expensive models ask for confirmation first. The carousel never spends money without asking: if a model is expensive or the limit is reached, it uses the gallery instead.
+- **Keys are stored in Windows Credential Manager**, not in a plain file. They stay on your computer.
+- Your wallpapers and settings live in `%LOCALAPPDATA%\DreamDesk`. Photos you attach as references are uploaded to Runware so the AI can see them.
+- The troubleshooting log is **off by default**.
+
+## Build from source
 
 ```
 pip install -r requirements.txt
 python dreamdesk.py
 ```
 
-Сборка EXE: `build.bat`. Установщик: `installer.iss` в [Inno Setup](https://jrsoftware.org/isinfo.php).
-При публикации тега `v*` GitHub Actions сам собирает установщик и выкладывает его в Releases.
+`build.bat` builds `dist\DreamDesk\DreamDesk.exe`. `installer.iss` builds the installer with [Inno Setup](https://jrsoftware.org/isinfo.php). Pushing a `v*` tag makes GitHub Actions build the installer and publish it to Releases automatically.
 
----
+Python 3.12 · PySide6 · Runware API · ComfyUI API · faster-whisper
 
-*English:* DreamDesk is a free Windows app that generates desktop wallpapers from a text
-prompt with AI (Runware), sets them automatically and rotates them on a schedule.
-Download the installer from [Releases](../../releases).
+## License
 
-Автор: **Iganic** · Лицензия MIT
+[MIT](LICENSE). Free to use, change and share.
+
+Made by **Iganic** (Kryvyi Rih, Ukraine) with the help of Claude.
