@@ -3482,7 +3482,8 @@ class MainWindow(QMainWindow):
         if SERVER.get("server"):
             SERVER["server"].close()
         args = sys.argv[1:] if getattr(sys, "frozen", False) else sys.argv
-        QProcess.startDetached(sys.executable, [a for a in args if a != "--tray"])
+        log(f"Перезапуск для смены языка: {self.cfg.get('ui_lang')}")
+        QProcess.startDetached(sys.executable, [a for a in args if a not in ("--tray", "--restart")] + ["--restart"])
         self.quit_app()
 
     def quit_app(self):
@@ -3510,9 +3511,19 @@ def main():
     app.setStyleSheet(ui_stylesheet())
 
     # только одна копия программы
+    if "--restart" in sys.argv:
+        # перезапуск: ждём, пока старая копия полностью закроется (до 10 секунд)
+        import time
+        for _ in range(50):
+            probe = QLocalSocket()
+            probe.connectToServer(APP_NAME + "_instance")
+            if not probe.waitForConnected(150):
+                break
+            probe.abort()
+            time.sleep(0.2)
     socket = QLocalSocket()
     socket.connectToServer(APP_NAME + "_instance")
-    if socket.waitForConnected(300):
+    if "--restart" not in sys.argv and socket.waitForConnected(300):
         print("DreamDesk уже запущен — показываю его окно.")
         if IS_WINDOWS:
             try:
