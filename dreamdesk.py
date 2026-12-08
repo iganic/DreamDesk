@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
                                QTextEdit, QVBoxLayout, QWidget)
 
 APP_NAME = "DreamDesk"
-APP_VERSION = "1.0-rc"
+APP_VERSION = "1.0"
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
 GALLERY_DIR = DATA_DIR / "gallery"
@@ -116,6 +116,9 @@ DEFAULT_CONFIG = {
     "spent_months": {},
     "debug_log": False,
     "welcome_done": False,
+    "comfy_url": "http://127.0.0.1:8188",
+    "comfy_workflow": "",
+    "comfy_steps": 0,
 }
 
 IS_WINDOWS = sys.platform == "win32"
@@ -432,8 +435,119 @@ def runware_request(tasks, key, timeout=180):
     return data.get("data") or []
 
 
-def generate_image(prompt, width, height, cfg, refs=None):
+# ---------------------------------------------------------------- ComfyUI (локально)
+COMFY_PREFIX = "comfy:"
+NEGATIVE = "text, watermark, letters, logo, signature, blurry, low quality, deformed"
+
+
+def is_comfy(model):
+    return (model or "").startswith(COMFY_PREFIX)
+
+
+def comfy_url(cfg):
+    return (cfg.get("comfy_url") or "http://127.0.0.1:8188").rstrip("/")
+
+
+def comfy_checkpoints(cfg):
+    """Список моделей (checkpoint), которые лежат в ComfyUI."""
+    try:
+        r = requests.get(f"{comfy_url(cfg)}/object_info/CheckpointLoaderSimple", timeout=8)
+        r.raise_for_status()
+    except requests.RequestException:
+        raise RuntimeError("ComfyUI не отвечает. Запущен ли он и верный ли адрес?")
+    info = r.json().get("CheckpointLoaderSimple", {})
+    names = info.get("input", {}).get("required", {}).get("ckpt_name", [[]])[0]
+    return list(names) if isinstance(names, list) else []
+
+
+def comfy_size(ckpt, sw, sh):
+    """Размер под тип модели: SD 1.5 рисует маленькие картинки, SDXL/FLUX — около 1 Мп."""
+    low = ckpt.lower()
+    area = 1_150_000 if any(x in low for x in ("xl", "flux", "sd3", "pony", "illustrious")) else 420_000
+    return generation_size(sw, sh, area)
+
+
+def comfy_workflow(prompt, ckpt, width, height, cfg):
+    seed = random.randint(1, 2**31 - 1)
+    custom = (cfg.get("comfy_workflow") or "").strip()
+    if custom and os.path.isfile(custom):
+        text = open(custom, encoding="utf-8").read()
+        safe = json.dumps(prompt)[1:-1]  # экранируем кавычки для вставки в JSON
+        for k, v in (("%PROMPT%", safe), ("%NEGATIVE%", NEGATIVE), ("%WIDTH%", str(width)),
+                     ("%HEIGHT%", str(height)), ("%SEED%", str(seed)), ("%CHECKPOINT%", ckpt)):
+            text = text.replace(k, v)
+        return json.loads(text)
+    low = ckpt.lower()
+    if "flux" in low:
+        steps, cfg_scale, sampler, scheduler = (4 if "schnell" in low else 20), 1.0, "euler", "simple"
+    elif "turbo" in low or "lightning" in low:
+        steps, cfg_scale, sampler, scheduler = 6, 2.0, "euler_ancestral", "normal"
+    else:
+        steps, cfg_scale, sampler, scheduler = 28, 6.5, "dpmpp_2m", "karras"
+    if int(cfg.get("comfy_steps") or 0) > 0:
+        steps = int(cfg["comfy_steps"])
+    return {
+        "4": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["4", 1]}},
+        "7": {"class_type": "CLIPTextEncode", "inputs": {"text": NEGATIVE, "clip": ["4", 1]}},
+        "5": {"class_type": "EmptyLatentImage", "inputs": {"width": width, "height": height, "batch_size": 1}},
+        "3": {"class_type": "KSampler", "inputs": {
+            "seed": seed, "steps": steps, "cfg": cfg_scale, "sampler_name": sampler,
+            "scheduler": scheduler, "denoise": 1.0, "model": ["4", 0],
+            "positive": ["6", 0], "negative": ["7", 0], "latent_image": ["5", 0]}},
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["3", 0], "vae": ["4", 2]}},
+        "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "DreamDesk", "images": ["8", 0]}},
+    }
+
+
+def comfy_generate(prompt, ckpt, width, height, cfg, progress=None, timeout=900):
+    import time
+    base = comfy_url(cfg)
+    workflow = comfy_workflow(prompt, ckpt, width, height, cfg)
+    try:
+        r = requests.post(f"{base}/prompt", json={"prompt": workflow, "client_id": str(uuid.uuid4())}, timeout=20)
+    except requests.RequestException:
+        raise RuntimeError("ComfyUI не отвечает. Запущен ли он и верный ли адрес?")
+    if r.status_code != 200:
+        try:
+            err = r.json().get("error", {})
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+        except Exception:
+            msg = r.text[:200]
+        raise RuntimeError(f"ComfyUI: {msg}")
+    prompt_id = r.json().get("prompt_id")
+    started = time.time()
+    while time.time() - started < timeout:
+        time.sleep(1.5)
+        if progress:
+            progress(f"Рисует компьютер (ComfyUI)… {int(time.time() - started)} сек")
+        try:
+            h = requests.get(f"{base}/history/{prompt_id}", timeout=10).json()
+        except requests.RequestException:
+            continue
+        job = h.get(prompt_id)
+        if not job:
+            continue
+        status = job.get("status", {})
+        if status.get("status_str") == "error":
+            raise RuntimeError("ComfyUI не смог нарисовать картинку — посмотрите его окно.")
+        for node in job.get("outputs", {}).values():
+            for img in node.get("images", []):
+                v = requests.get(f"{base}/view", params={"filename": img["filename"],
+                                                        "subfolder": img.get("subfolder", ""),
+                                                        "type": img.get("type", "output")}, timeout=60)
+                v.raise_for_status()
+                return v.content
+    raise RuntimeError("ComfyUI рисует слишком долго — попробуйте модель полегче.")
+
+
+def generate_image(prompt, width, height, cfg, refs=None, progress=None):
     """Возвращает (картинка, цена, какой размер подошёл)."""
+    model = cfg.get("runware_model") or ""
+    if is_comfy(model):
+        if refs:
+            raise RuntimeError("Фото-образцы с ComfyUI пока не работают — выберите облачную модель.")
+        return comfy_generate(prompt, model[len(COMFY_PREFIX):], width, height, cfg, progress), 0.0, None
     key = cfg.get("runware_key", "").strip()
     if not key:
         raise RuntimeError("Не указан ключ Runware. Откройте вкладку «Настройки».")
@@ -507,6 +621,8 @@ def search_models(query, key, source="official", offset=0, limit=20):
 def estimate_cost(model, cfg):
     """Примерная цена одной картинки: по факту прошлых генераций или из встроенного списка."""
     import re
+    if is_comfy(model):
+        return 0.0
     known = cfg.get("model_costs", {}).get(model)
     if isinstance(known, (int, float)):
         return float(known)
@@ -801,7 +917,9 @@ class GenerateWorker(QThread):
             sw, sh = self.screen
             gw, gh = generation_size(sw, sh)
             self.progress.emit("Рисую обои… (обычно 10–40 секунд)")
-            raw, cost, size_used = generate_image(full, gw, gh, self.cfg, ref_urls)
+            if is_comfy(self.cfg.get("runware_model")):
+                gw, gh = comfy_size(self.cfg["runware_model"], sw, sh)
+            raw, cost, size_used = generate_image(full, gw, gh, self.cfg, ref_urls, self.progress.emit)
 
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             name = f"dream_{stamp}_{uuid.uuid4().hex[:6]}"
@@ -1310,7 +1428,8 @@ class CompareWorker(QThread):
                 prompt = improve_prompt(prompt, cfg)
             started = time.time()
             try:
-                raw, cost, size_used = generate_image(f"{prompt}, {WALLPAPER_SUFFIX}", gw, gh, cfg)
+                w_, h_ = comfy_size(air, sw, sh) if is_comfy(air) else (gw, gh)
+                raw, cost, size_used = generate_image(f"{prompt}, {WALLPAPER_SUFFIX}", w_, h_, cfg)
                 with Image.open(io.BytesIO(raw)) as im:
                     fitted = ImageOps.fit(im.convert("RGB"), (sw, sh), Image.LANCZOS)
                 stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -1516,6 +1635,8 @@ class MainWindow(QMainWindow):
         return models
 
     def price_text(self, m):
+        if is_comfy(m["air"]):
+            return "бесплатно, без интернета"
         cost = self.cfg.get("model_costs", {}).get(m["air"])
         if isinstance(cost, (int, float)):
             return f"≈ ${cost:.4f} за картинку (по факту)"
@@ -1527,7 +1648,8 @@ class MainWindow(QMainWindow):
         self.model_combo.blockSignals(True)
         self.model_combo.clear()
         for m in self.all_models():
-            label = f"{'⭐ ' if m.get('mine') else ''}{m['name']}   ·   {self.price_text(m)}"
+            star = "⭐ " if m.get("mine") and not is_comfy(m["air"]) else ""
+            label = f"{star}{m['name']}   ·   {self.price_text(m)}"
             self.model_combo.addItem(label, m["air"])
             self.model_combo.setItemData(self.model_combo.count() - 1,
                                          f"ID: {m['air']}", Qt.ToolTipRole)
@@ -1753,7 +1875,7 @@ class MainWindow(QMainWindow):
         if not text:
             self.status_label.setText("Сначала напишите, что нарисовать.")
             return
-        if not self.cfg.get("runware_key"):
+        if not self.cfg.get("runware_key") and not is_comfy(self.cfg.get("runware_model")):
             QMessageBox.warning(self, APP_NAME, "Сначала вставьте ключ Runware во вкладке «Настройки».")
             self.tabs.setCurrentWidget(self.settings_page)
             return
@@ -1869,7 +1991,13 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "create_btn") or (self.worker and self.worker.isRunning()):
             return
         one = estimate_cost(self.cfg.get("runware_model"), self.cfg)
-        self.create_btn.setText("Создать обои" + (f"   ·   ≈ {fmt_money(one)}" if one is not None else ""))
+        if one == 0:
+            hint = "   ·   бесплатно"
+        elif one is not None:
+            hint = f"   ·   ≈ {fmt_money(one)}"
+        else:
+            hint = ""
+        self.create_btn.setText("Создать обои" + hint)
 
     def stop_busy(self):
         self.busy_timer.stop()
@@ -2302,6 +2430,30 @@ class MainWindow(QMainWindow):
         models_hint.setWordWrap(True)
         form.addRow("", models_hint)
 
+        comfy_row = QHBoxLayout()
+        self.comfy_edit = QLineEdit(self.cfg.get("comfy_url", "http://127.0.0.1:8188"))
+        self.comfy_edit.setPlaceholderText("Адрес ComfyUI, обычно http://127.0.0.1:8188")
+        comfy_row.addWidget(self.comfy_edit, 1)
+        comfy_btn = QPushButton("🔌 Подключить ComfyUI")
+        comfy_btn.clicked.connect(self.connect_comfy)
+        comfy_row.addWidget(comfy_btn)
+        form.addRow("Локально:", comfy_row)
+        wf_row = QHBoxLayout()
+        self.comfy_wf_edit = QLineEdit(self.cfg.get("comfy_workflow", ""))
+        self.comfy_wf_edit.setPlaceholderText("Необязательно: свой workflow ComfyUI (API JSON с %PROMPT% %WIDTH% %HEIGHT% %SEED%)")
+        wf_row.addWidget(self.comfy_wf_edit, 1)
+        wf_btn = QPushButton("📂")
+        wf_btn.setFixedWidth(44)
+        wf_btn.clicked.connect(lambda: self.comfy_wf_edit.setText(
+            QFileDialog.getOpenFileName(self, "Workflow ComfyUI", "", "JSON (*.json)")[0] or self.comfy_wf_edit.text()))
+        wf_row.addWidget(wf_btn)
+        form.addRow("", wf_row)
+        self.comfy_status = QLabel("Рисуйте бесплатно и без интернета на своей видеокарте через ComfyUI. "
+                                   "Запустите ComfyUI и нажмите «Подключить» — его модели появятся в списке «Нейросеть».")
+        self.comfy_status.setObjectName("hint")
+        self.comfy_status.setWordWrap(True)
+        form.addRow("", self.comfy_status)
+
         self.claude_edit = QLineEdit(self.cfg["claude_key"])
         self.claude_edit.setEchoMode(QLineEdit.Password)
         self.claude_edit.setPlaceholderText("Необязательно — для перевода и улучшения запросов")
@@ -2411,6 +2563,8 @@ class MainWindow(QMainWindow):
         self.cfg["speech_lang"] = self.lang_combo.currentData() or ""
         self.cfg["whisper_size"] = self.whisper_combo.currentData()
         self.cfg["autostart"] = self.autostart_cb.isChecked()
+        self.cfg["comfy_url"] = self.comfy_edit.text().strip() or "http://127.0.0.1:8188"
+        self.cfg["comfy_workflow"] = self.comfy_wf_edit.text().strip()
         self.cfg["confirm_above"] = self.confirm_spin.currentData()
         self.cfg["month_limit"] = self.limit_spin.currentData()
         self.cfg["debug_log"] = self.debug_cb.isChecked()
@@ -2469,6 +2623,31 @@ class MainWindow(QMainWindow):
                     self.mic_test_label.setText(f"✅ «{rec.device_name}» слышит вас. Не забудьте сохранить настройки.")
         timer.timeout.connect(tick)
         timer.start(200)
+
+    def connect_comfy(self):
+        self.cfg["comfy_url"] = self.comfy_edit.text().strip() or "http://127.0.0.1:8188"
+        self.comfy_status.setText("Подключаюсь к ComfyUI…")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        QApplication.processEvents()
+        try:
+            names = comfy_checkpoints(self.cfg)
+        except Exception as e:
+            self.comfy_status.setText(f"⚠ {e}")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not names:
+            self.comfy_status.setText("ComfyUI отвечает, но моделей в нём нет. Положите модель (.safetensors) "
+                                      "в папку ComfyUI/models/checkpoints и нажмите ещё раз.")
+            return
+        mine = self.cfg.setdefault("my_models", [])
+        mine[:] = [m for m in mine if not is_comfy(m["air"])]
+        for n in names:
+            mine.append({"air": COMFY_PREFIX + n, "name": f"🖥 {Path(n).stem} (на компьютере)", "price": ""})
+        self.store.save_config()
+        self.fill_model_combo()
+        self.comfy_status.setText(f"✅ ComfyUI подключён. Моделей: {len(names)} — они в списке «Нейросеть» "
+                                  "со значком 🖥. Рисуют бесплатно и без интернета.")
 
     def add_my_model(self, air, name=None):
         air = air.strip()
@@ -2747,7 +2926,7 @@ class MainWindow(QMainWindow):
         if len(models) < 2:
             self.cmp_status.setText("Отметьте хотя бы две модели слева.")
             return
-        if not self.cfg.get("runware_key"):
+        if not self.cfg.get("runware_key") and not all(is_comfy(a) for a, _ in models):
             self.cmp_status.setText("Сначала вставьте ключ Runware в Настройках.")
             return
         known = [estimate_cost(a, self.cfg) for a, _ in models[:6]]
