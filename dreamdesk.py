@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
                                QTextEdit, QVBoxLayout, QWidget)
 
 APP_NAME = "DreamDesk"
-APP_VERSION = "1.0-beta"
+APP_VERSION = "1.0-rc"
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
 GALLERY_DIR = DATA_DIR / "gallery"
@@ -111,6 +111,11 @@ DEFAULT_CONFIG = {
     "last_change": None,
     "seq_index": 0,
     "tray_hint_shown": False,
+    "confirm_above": 0.05,
+    "month_limit": 3.0,
+    "spent_months": {},
+    "debug_log": False,
+    "welcome_done": False,
 }
 
 IS_WINDOWS = sys.platform == "win32"
@@ -133,12 +138,44 @@ def save_json(path, data):
     os.replace(tmp, path)
 
 
+SECRET_KEYS = ("runware_key", "claude_key", "elevenlabs_key")
+
+
+def _keyring():
+    """Защищённое хранилище Windows (Диспетчер учётных данных). None — если недоступно."""
+    try:
+        import keyring
+        backend = keyring.get_keyring()
+        if "fail" in type(backend).__module__.lower() or "null" in type(backend).__name__.lower():
+            return None
+        return keyring
+    except Exception:
+        return None
+
+
 class Store:
     def __init__(self):
         GALLERY_DIR.mkdir(parents=True, exist_ok=True)
         self.config = dict(DEFAULT_CONFIG)
         saved = load_json(CONFIG_FILE, {})
         self.config.update(saved)
+        if saved and "debug_log" not in saved:
+            self.config["debug_log"] = True     # у тех, кто тестировал раньше, журнал оставляем
+            self.config["welcome_done"] = True
+        self.keyring = _keyring()
+        self._saved_secrets = {}
+        if self.keyring:
+            for k in SECRET_KEYS:
+                try:
+                    value = self.keyring.get_password(APP_NAME, k)
+                except Exception:
+                    value = None
+                if value:
+                    self.config[k] = value
+                    self._saved_secrets[k] = value
+            # старые ключи из файла переедут в хранилище при первом сохранении
+            if any(saved.get(k) for k in SECRET_KEYS):
+                self.save_config()
         if saved and saved.get("config_version", 1) < 2:
             self.config["runware_model"] = "runware:101@1"  # лучше качество по умолчанию
             self.config["config_version"] = 2
@@ -147,7 +184,24 @@ class Store:
         self.gallery = [g for g in self.gallery if (GALLERY_DIR / g["file"]).exists()]
 
     def save_config(self):
-        save_json(CONFIG_FILE, self.config)
+        data = dict(self.config)
+        if self.keyring:
+            for k in SECRET_KEYS:
+                value = data.get(k, "")
+                try:
+                    if value != self._saved_secrets.get(k, ""):
+                        if value:
+                            self.keyring.set_password(APP_NAME, k, value)
+                        else:
+                            try:
+                                self.keyring.delete_password(APP_NAME, k)
+                            except Exception:
+                                pass
+                        self._saved_secrets[k] = value
+                    data[k] = ""      # в файл настроек ключи больше не пишем
+                except Exception:
+                    pass              # хранилище не сработало — ключ останется в файле
+        save_json(CONFIG_FILE, data)
 
     def save_gallery(self):
         save_json(GALLERY_FILE, self.gallery)
@@ -449,6 +503,33 @@ def search_models(query, key, source="official", offset=0, limit=20):
     return models, (total if isinstance(total, int) else len(models))
 
 
+# ---------------------------------------------------------------- деньги
+def estimate_cost(model, cfg):
+    """Примерная цена одной картинки: по факту прошлых генераций или из встроенного списка."""
+    import re
+    known = cfg.get("model_costs", {}).get(model)
+    if isinstance(known, (int, float)):
+        return float(known)
+    for m in MODEL_CATALOG:
+        if m["air"] == model and m.get("price"):
+            found = re.findall(r"\$\s*([0-9]*\.?[0-9]+)", m["price"])
+            if found:
+                return max(float(x) for x in found)
+    return None
+
+
+def month_key():
+    return datetime.now().strftime("%Y-%m")
+
+
+def spent_this_month(cfg):
+    return float(cfg.get("spent_months", {}).get(month_key(), 0.0))
+
+
+def fmt_money(v):
+    return f"${v:.2f}" if v >= 0.1 else f"${v:.3f}"
+
+
 # ---------------------------------------------------------------- рамка под значками
 FRAME_COLORS = {"Голубой": "#6fa8dc", "Серый": "#8a8f99", "Тёмный": "#1c1f26",
                 "Белый": "#ffffff", "Фиолетовый": "#8e6cff"}
@@ -651,7 +732,8 @@ class OutpaintWorker(QThread):
             log(f"Отдалить: нейросеть вернула {out.size[0]}x{out.size[1]}, "
                 f"ожидалось {src_w + ext['left'] + ext['right']}x{src_h + ext['top'] + ext['bottom']}")
             try:
-                out.save(LOG_DIR / "last_outpaint_raw.jpg", quality=90)
+                if DEBUG["on"]:
+                    out.save(LOG_DIR / "last_outpaint_raw.jpg", quality=90)
             except Exception:
                 pass
             full_w = src_w + ext["left"] + ext["right"]
@@ -800,7 +882,12 @@ LOG_FILE = LOG_DIR / "dreamdesk.log"
 LAST_VOICE = LOG_DIR / "last_voice.wav"
 
 
+DEBUG = {"on": False}
+
+
 def log(msg):
+    if not DEBUG["on"]:
+        return
     try:
         if LOG_FILE.exists() and LOG_FILE.stat().st_size > 1_000_000:
             LOG_FILE.unlink()
@@ -1009,6 +1096,86 @@ class TranscribeWorker(QThread):
             self.failed.emit(str(e))
 
 
+def check_runware_key(key):
+    """Бесплатная проверка ключа: короткий поиск по каталогу моделей."""
+    runware_request([{"taskType": "modelSearch", "taskUUID": str(uuid.uuid4()),
+                      "search": "flux", "limit": 1}], key, timeout=20)
+
+
+class WelcomeDialog(QDialog):
+    def __init__(self, parent, cfg):
+        super().__init__(parent)
+        self.cfg = cfg
+        self.key = ""
+        self.setWindowTitle("Добро пожаловать в DreamDesk")
+        self.resize(640, 520)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(28, 24, 28, 24)
+        lay.setSpacing(12)
+        title = QLabel("✨ Добро пожаловать в DreamDesk!")
+        title.setObjectName("title")
+        lay.addWidget(title)
+        intro = QLabel("Опишите словами обои своей мечты — нейросеть нарисует их под ваш экран "
+                       "и сама поставит на рабочий стол. Можно надиктовать голосом, добавить свои фото, "
+                       "сделать доску желаний и включить карусель, чтобы обои менялись сами.")
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+        step = QLabel("<b>Остался один шаг — ключ Runware.</b> Это сервис, который рисует картинки. "
+                      "Платите только за то, что нарисовали: обычно 1–5 центов за картинку.<br><br>"
+                      "1. Зайдите на <a style='color:#9d7bff' href='https://runware.ai'>runware.ai</a> и зарегистрируйтесь.<br>"
+                      "2. Пополните баланс (хватит и $5).<br>"
+                      "3. В личном кабинете откройте раздел <b>API Keys</b> и создайте ключ.<br>"
+                      "4. Скопируйте его и вставьте сюда:")
+        step.setWordWrap(True)
+        step.setOpenExternalLinks(True)
+        step.setTextFormat(Qt.RichText)
+        lay.addWidget(step)
+        self.edit = QLineEdit()
+        self.edit.setEchoMode(QLineEdit.Password)
+        self.edit.setPlaceholderText("Вставьте ключ Runware")
+        lay.addWidget(self.edit)
+        self.status = QLabel("")
+        self.status.setWordWrap(True)
+        lay.addWidget(self.status)
+        note = QLabel("🔒 Ключ хранится только на вашем компьютере, в защищённом хранилище Windows. "
+                      "Лимит трат по умолчанию — $3 в месяц, его можно изменить в Настройках.")
+        note.setObjectName("hint")
+        note.setWordWrap(True)
+        lay.addWidget(note)
+        lay.addStretch()
+        row = QHBoxLayout()
+        later = QPushButton("Позже")
+        later.clicked.connect(self.reject)
+        row.addWidget(later)
+        row.addStretch()
+        self.ok = QPushButton("Проверить ключ и начать")
+        self.ok.setObjectName("primary")
+        self.ok.clicked.connect(self.check)
+        row.addWidget(self.ok)
+        lay.addLayout(row)
+
+    def check(self):
+        key = self.edit.text().strip()
+        if not key:
+            self.status.setText("Вставьте ключ.")
+            return
+        self.ok.setEnabled(False)
+        self.status.setText("Проверяю ключ…")
+        QApplication.processEvents()
+        try:
+            check_runware_key(key)
+        except Exception as e:
+            self.ok.setEnabled(True)
+            msg = str(e)
+            if "нет связи" in msg.lower():
+                self.status.setText("⚠ Нет связи с Runware — проверьте интернет.")
+            else:
+                self.status.setText(f"⚠ Ключ не подошёл: {msg}")
+            return
+        self.key = key
+        self.accept()
+
+
 class ModelSearchDialog(QDialog):
     """Каталог моделей Runware: листать страницами, отмечать галочками, добавлять."""
     PAGE = 20
@@ -1193,6 +1360,7 @@ class MainWindow(QMainWindow):
 
         self.build_tray()
         self.refresh_gallery()
+        self.update_price_hint()
         self.update_carousel_status()
 
         self.timer = QTimer(self)
@@ -1200,10 +1368,25 @@ class MainWindow(QMainWindow):
         self.timer.start(60 * 1000)
         QTimer.singleShot(5000, self.carousel_tick)  # догоняем пропущенную смену
 
-        if not self.cfg["runware_key"]:
-            self.tabs.setCurrentWidget(self.settings_page)
         if not start_hidden:
             self.show()
+        if not self.cfg["runware_key"] and not self.cfg.get("welcome_done") and not start_hidden:
+            QTimer.singleShot(400, self.show_welcome)
+        elif not self.cfg["runware_key"]:
+            self.tabs.setCurrentWidget(self.settings_page)
+
+    def show_welcome(self):
+        dlg = WelcomeDialog(self, self.cfg)
+        self.cfg["welcome_done"] = True
+        if dlg.exec() and dlg.key:
+            self.cfg["runware_key"] = dlg.key
+            self.runware_edit.setText(dlg.key)
+            self.update_keys_status()
+            self.status_label.setText("✅ Ключ сохранён. Напишите или надиктуйте, какие обои хотите!")
+            self.tabs.setCurrentIndex(0)
+        else:
+            self.tabs.setCurrentWidget(self.settings_page)
+        self.store.save_config()
 
     # ------------------------------------------------ вкладка «Создать»
     def build_create_tab(self):
@@ -1351,7 +1534,11 @@ class MainWindow(QMainWindow):
         idx = self.model_combo.findData(self.cfg.get("runware_model"))
         self.model_combo.setCurrentIndex(max(idx, 0))
         self.model_combo.blockSignals(False)
-        self.spent_label.setText(f"Потрачено всего: ${float(self.cfg.get('spent_total', 0)):.2f}")
+        limit = float(self.cfg.get("month_limit", 0) or 0)
+        self.spent_label.setText(f"За месяц: {fmt_money(spent_this_month(self.cfg))}"
+                                 + (f" из {fmt_money(limit)}" if limit > 0 else ""))
+        self.spent_label.setToolTip(f"Всего потрачено: ${float(self.cfg.get('spent_total', 0)):.2f}")
+        self.update_price_hint()
         self.fill_compare_models()
 
     def on_model_chosen(self, index):
@@ -1410,7 +1597,8 @@ class MainWindow(QMainWindow):
         seconds = self.record_ticks / 5
         log(f"Запись остановлена: {seconds:.1f} сек, пик громкости {self.recorder.peak:.3f}, {len(wav)} байт")
         try:
-            LAST_VOICE.write_bytes(wav)
+            if DEBUG["on"]:
+                LAST_VOICE.write_bytes(wav)
         except Exception:
             pass
         self.last_peak = self.recorder.peak
@@ -1580,6 +1768,8 @@ class MainWindow(QMainWindow):
                 "Всё равно рисовать с русским запросом?")
             if answer != QMessageBox.Yes:
                 return
+        if not self.money_ok(self.cfg.get("runware_model")):
+            return
         self.start_generation(text, self.selected_style(), from_carousel=False, refs=self.refs)
 
     def start_generation(self, text, style, from_carousel, refs=None):
@@ -1629,16 +1819,62 @@ class MainWindow(QMainWindow):
         self.create_btn.setEnabled(False)
         self.busy_step = 0
         self.busy_timer.start(400)
+        if not self.money_ok(OUTPAINT_MODEL):
+            self.stop_busy()
+            return
         self.worker = OutpaintWorker(item, zoom.currentData(), "", self.cfg, screen_size())
         self.worker.progress.connect(self.status_label.setText)
         self.worker.done.connect(self.on_generated)
         self.worker.failed.connect(self.on_failed)
         self.worker.start()
 
+    # ---- деньги
+    def record_cost(self, model, cost):
+        if model and isinstance(cost, (int, float)):
+            self.cfg.setdefault("model_costs", {})[model] = cost
+            self.cfg["spent_total"] = float(self.cfg.get("spent_total", 0)) + cost
+            months = self.cfg.setdefault("spent_months", {})
+            months[month_key()] = float(months.get(month_key(), 0)) + cost
+        if hasattr(self, "limit_info"):
+            self.limit_info.setText(f"В этом месяце потрачено: {fmt_money(spent_this_month(self.cfg))}")
+
+    def money_ok(self, model, count=1, silent=False):
+        """Проверка перед генерацией: месячный лимит и подтверждение дорогих моделей.
+        silent=True — для карусели: никаких вопросов, просто «можно/нельзя»."""
+        limit = float(self.cfg.get("month_limit", 0) or 0)
+        spent = spent_this_month(self.cfg)
+        one = estimate_cost(model, self.cfg)
+        total = (one or 0) * count
+        if limit > 0 and spent + total > limit:
+            if not silent:
+                QMessageBox.warning(
+                    self, APP_NAME,
+                    f"Достигнут лимит трат на этот месяц: потрачено {fmt_money(spent)} из {fmt_money(limit)}.\n\n"
+                    "Лимит можно увеличить во вкладке «Настройки».")
+            return False
+        threshold = float(self.cfg.get("confirm_above", 0.05) or 0)
+        if silent:
+            return one is not None and (threshold <= 0 or one <= threshold)
+        if one is None:
+            text = ("Цена этой нейросети пока неизвестна — программа узнает её после первой картинки.\n\n"
+                    "Продолжить?")
+        elif threshold > 0 and one > threshold:
+            text = (f"Эта нейросеть дороже обычного: примерно {fmt_money(one)} за картинку"
+                    + (f", всего около {fmt_money(total)}" if count > 1 else "") + ".\n\nПродолжить?")
+        else:
+            return True
+        return QMessageBox.question(self, APP_NAME, text) == QMessageBox.Yes
+
+    def update_price_hint(self):
+        if not hasattr(self, "create_btn") or (self.worker and self.worker.isRunning()):
+            return
+        one = estimate_cost(self.cfg.get("runware_model"), self.cfg)
+        self.create_btn.setText("Создать обои" + (f"   ·   ≈ {fmt_money(one)}" if one is not None else ""))
+
     def stop_busy(self):
         self.busy_timer.stop()
-        self.create_btn.setText("Создать обои")
         self.create_btn.setEnabled(True)
+        self.update_price_hint()
 
     def busy_tick(self):
         frames = "⏳", "⌛"
@@ -1652,9 +1888,7 @@ class MainWindow(QMainWindow):
         size_used = item.pop("size_used", None)
         if model and size_used:
             self.cfg.setdefault("model_sizes", {})[model] = size_used
-        if model and isinstance(item.get("cost"), (int, float)):
-            self.cfg.setdefault("model_costs", {})[model] = item["cost"]
-            self.cfg["spent_total"] = float(self.cfg.get("spent_total", 0)) + item["cost"]
+        self.record_cost(model, item.get("cost"))
         self.store.save_config()
         self.fill_model_combo()
         self.store.add_image(item)
@@ -1997,6 +2231,12 @@ class MainWindow(QMainWindow):
                     return
                 self.car_status.setText("Укажите тему для новых обоев.")
                 return
+            if not self.money_ok(self.cfg.get("runware_model"), silent=True):
+                # дорого, неизвестная цена или лимит — карусель не тратит деньги, берёт из галереи
+                log("Карусель: новая картинка не создана (лимит/цена), беру из галереи")
+                if not self.change_from_gallery(any_image=True):
+                    self.car_status.setText("Лимит трат или дорогая модель — новые обои не созданы.")
+                return
             self.mark_changed()
             self.start_generation(theme, self.cfg["theme_style"], from_carousel=True)
             return
@@ -2108,6 +2348,31 @@ class MainWindow(QMainWindow):
         self.eleven_edit.setPlaceholderText("Нужен, только если выбран голосовой ввод через ElevenLabs")
         form.addRow("Ключ ElevenLabs:", self.eleven_edit)
 
+        self.confirm_spin = QComboBox()
+        for label, v in (("дороже $0.03", 0.03), ("дороже $0.05 (рекомендую)", 0.05),
+                         ("дороже $0.10", 0.10), ("дороже $0.25", 0.25), ("никогда не спрашивать", 0.0)):
+            self.confirm_spin.addItem(label, v)
+        self.confirm_spin.setCurrentIndex(max(0, self.confirm_spin.findData(self.cfg.get("confirm_above", 0.05))))
+        form.addRow("Спрашивать, если картинка:", self.confirm_spin)
+        limit_row = QHBoxLayout()
+        self.limit_spin = QComboBox()
+        for v in (1, 2, 3, 5, 10, 20, 50, 0):
+            self.limit_spin.addItem("без лимита" if v == 0 else f"${v} в месяц", float(v))
+        idx = self.limit_spin.findData(float(self.cfg.get("month_limit", 3.0)))
+        if idx < 0:
+            self.limit_spin.addItem(f"${self.cfg.get('month_limit')} в месяц", float(self.cfg.get("month_limit")))
+            idx = self.limit_spin.count() - 1
+        self.limit_spin.setCurrentIndex(idx)
+        limit_row.addWidget(self.limit_spin)
+        self.limit_info = QLabel("")
+        self.limit_info.setObjectName("hint")
+        limit_row.addWidget(self.limit_info, 1)
+        form.addRow("Лимит трат:", limit_row)
+
+        self.debug_cb = QCheckBox("Вести журнал для поиска ошибок (вместе с последней записью голоса)")
+        self.debug_cb.setChecked(self.cfg.get("debug_log", False))
+        form.addRow(self.debug_cb)
+
         self.autostart_cb = QCheckBox("Запускать DreamDesk вместе с Windows (нужно для карусели)")
         self.autostart_cb.setChecked(self.cfg["autostart"])
         form.addRow(self.autostart_cb)
@@ -2146,6 +2411,17 @@ class MainWindow(QMainWindow):
         self.cfg["speech_lang"] = self.lang_combo.currentData() or ""
         self.cfg["whisper_size"] = self.whisper_combo.currentData()
         self.cfg["autostart"] = self.autostart_cb.isChecked()
+        self.cfg["confirm_above"] = self.confirm_spin.currentData()
+        self.cfg["month_limit"] = self.limit_spin.currentData()
+        self.cfg["debug_log"] = self.debug_cb.isChecked()
+        DEBUG["on"] = self.cfg["debug_log"]
+        if not DEBUG["on"]:
+            for f in (LAST_VOICE, LOG_DIR / "last_outpaint_raw.jpg"):
+                try:
+                    f.unlink()
+                except Exception:
+                    pass
+        self.fill_model_combo()
         problem = ""
         try:
             set_autostart(self.cfg["autostart"])
@@ -2239,6 +2515,10 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(2500, reset)
 
     def update_keys_status(self):
+        if hasattr(self, "limit_info"):
+            self.limit_info.setText(f"В этом месяце потрачено: {fmt_money(spent_this_month(self.cfg))}")
+        safe = ("🔒 Ключи хранятся в защищённом хранилище Windows (Диспетчер учётных данных)."
+                if self.store.keyring else "⚠ Защищённое хранилище недоступно — ключи хранятся в файле настроек.")
         def show(key):
             return f"✅ сохранён (…{key[-4:]})" if len(key) >= 8 else ("✅ сохранён" if key else "❌ не указан")
         self.keys_status.setText(
@@ -2247,7 +2527,8 @@ class MainWindow(QMainWindow):
             + ("" if self.cfg["claude_key"] else "  — без него для FLUX пишите по-английски")
             + ("\n🎤 Голос: распознаётся на компьютере, бесплатно"
                if self.cfg.get("stt_mode", "local") == "local"
-               else f"\n🎤 Голос через ElevenLabs, ключ: {show(self.cfg.get('elevenlabs_key', ''))}"))
+               else f"\n🎤 Голос через ElevenLabs, ключ: {show(self.cfg.get('elevenlabs_key', ''))}")
+            + f"\n{safe}")
 
     # ------------------------------------------------ общее
     def set_cfg(self, key, value, refresh_status=False):
@@ -2469,6 +2750,20 @@ class MainWindow(QMainWindow):
         if not self.cfg.get("runware_key"):
             self.cmp_status.setText("Сначала вставьте ключ Runware в Настройках.")
             return
+        known = [estimate_cost(a, self.cfg) for a, _ in models[:6]]
+        unknown = sum(1 for k in known if k is None)
+        total = sum(k for k in known if k is not None)
+        limit = float(self.cfg.get("month_limit", 0) or 0)
+        spent = spent_this_month(self.cfg)
+        if limit > 0 and spent + total > limit:
+            QMessageBox.warning(self, APP_NAME, f"Не хватит месячного лимита: потрачено {fmt_money(spent)} "
+                                f"из {fmt_money(limit)}, а сравнение стоит около {fmt_money(total)}.")
+            return
+        text = f"Сравнение {len(models[:6])} моделей обойдётся примерно в {fmt_money(total)}"
+        if unknown:
+            text += f" (плюс {unknown} с пока неизвестной ценой)"
+        if QMessageBox.question(self, APP_NAME, text + ".\n\nНачать?") != QMessageBox.Yes:
+            return
         self.cmp_results.clear()
         self.cmp_btn.setEnabled(False)
         self.cmp_worker = CompareWorker(prompt, models[:6], self.cfg, screen_size())
@@ -2485,9 +2780,7 @@ class MainWindow(QMainWindow):
         if model and size_used:
             self.cfg.setdefault("model_sizes", {})[model] = size_used
         cost = item.get("cost")
-        if model and isinstance(cost, (int, float)):
-            self.cfg.setdefault("model_costs", {})[model] = cost
-            self.cfg["spent_total"] = float(self.cfg.get("spent_total", 0)) + cost
+        self.record_cost(model, cost)
         self.store.save_config()
         self.store.add_image(item)
         price = f"${cost:.4f}" if isinstance(cost, (int, float)) else "цена неизвестна"
@@ -2699,6 +2992,7 @@ def main():
             pass
 
     store = Store()
+    DEBUG["on"] = bool(store.config.get("debug_log"))
     window = MainWindow(store, start_hidden="--tray" in sys.argv)
     if "--tray" not in sys.argv:
         QTimer.singleShot(300, window.show_window)
