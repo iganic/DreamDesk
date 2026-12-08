@@ -11,7 +11,7 @@ echo Устанавливаю библиотеки...
 pip install -q -r requirements.txt pyinstaller
 python make_icon.py
 echo Собираю DreamDesk.exe ...
-pyinstaller --noconfirm --clean --windowed --name DreamDesk --icon icon.ico --collect-all faster_whisper --collect-all ctranslate2 --collect-all keyring dreamdesk.py
+pyinstaller --noconfirm --clean --windowed --name DreamDesk --icon icon.ico --collect-all faster_whisper --collect-all ctranslate2 --collect-all keyring --collect-all qtawesome dreamdesk.py
 if exist dist\DreamDesk\DreamDesk.exe (
   echo.
   echo ГОТОВО: dist\DreamDesk\DreamDesk.exe

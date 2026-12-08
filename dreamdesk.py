@@ -22,7 +22,8 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
                                QColorDialog, QComboBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem,
-                               QMainWindow, QMenu, QMessageBox, QPushButton,
+                               QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton,
+                               QScrollArea,
                                QSlider, QSpinBox, QSystemTrayIcon, QTabWidget,
                                QTextEdit, QVBoxLayout, QWidget)
 
@@ -956,8 +957,8 @@ def make_app_icon():
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
     g = QLinearGradient(0, 0, 256, 256)
-    g.setColorAt(0, QColor("#7c4dff"))
-    g.setColorAt(1, QColor("#00bcd4"))
+    g.setColorAt(0, QColor("#7c5cff"))
+    g.setColorAt(1, QColor("#22d3ee"))
     p.setBrush(g)
     p.setPen(Qt.NoPen)
     p.drawRoundedRect(8, 8, 240, 240, 56, 56)
@@ -969,29 +970,191 @@ def make_app_icon():
     return QIcon(pm)
 
 
-STYLE_SHEET = """
-QWidget { background: #14121c; color: #e8e6f0; font-family: 'Segoe UI'; font-size: 14px; }
-QTabWidget::pane { border: 1px solid #2c2840; border-radius: 10px; top: -1px; }
-QTabBar::tab { background: #1c1928; padding: 10px 22px; border-top-left-radius: 8px;
-               border-top-right-radius: 8px; margin-right: 2px; color: #a9a4c0; }
-QTabBar::tab:selected { background: #2a2540; color: #ffffff; }
-QTextEdit, QLineEdit, QSpinBox, QComboBox { background: #1f1c2c; border: 1px solid #353050;
-               border-radius: 8px; padding: 6px; selection-background-color: #7c4dff; }
-QTextEdit:focus, QLineEdit:focus { border: 1px solid #7c4dff; }
-QPushButton { background: #2a2540; border: 1px solid #3a3456; border-radius: 8px; padding: 8px 14px; }
-QPushButton:hover { background: #352f52; }
-QPushButton:checked { background: #7c4dff; border-color: #9d7bff; color: white; }
-QPushButton#primary { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #7c4dff, stop:1 #00bcd4);
-               color: white; font-size: 16px; font-weight: bold; padding: 12px; border: none; }
-QPushButton#primary:disabled { background: #3a3456; color: #8a85a0; }
-QListWidget { background: #1a1725; border: none; border-radius: 10px; }
-QListWidget::item:selected { background: #3a2f6a; border-radius: 8px; }
-QLabel#hint { color: #8f8aa8; font-size: 12px; }
-QLabel#title { font-size: 22px; font-weight: bold; }
-QCheckBox::indicator { width: 18px; height: 18px; }
-QToolTip { background: #2a2540; color: #e8e6f0; border: 1px solid #4a4370;
-           border-radius: 6px; padding: 5px 8px; font-size: 12px; }
+# ---------------------------------------------------------------- оформление
+C = {
+    "bg": "#0e1016", "side": "#12141c", "card": "#171a24", "raised": "#1f2330",
+    "border": "#252a39", "border2": "#313748", "text": "#e7e9f0", "muted": "#8a90a6",
+    "accent": "#7c5cff", "accent2": "#9a80ff", "accent_dim": "#272049", "ok": "#2fbf71",
+    "danger": "#e5484d",
+}
+
+STYLE_SHEET = f"""
+* {{ font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif; font-size: 10pt; }}
+QMainWindow, QDialog, QStackedWidget, QScrollArea {{ background: {C["bg"]}; }}
+QWidget#page {{ background: {C["bg"]}; }}
+QWidget {{ color: {C["text"]}; }}
+QWidget#sidebar {{ background: {C["side"]}; border-right: 1px solid {C["border"]}; }}
+QLabel {{ background: transparent; }}
+QLabel#logo {{ font-size: 14pt; font-weight: 700; color: white; }}
+QLabel#title {{ font-size: 17pt; font-weight: 600; color: white; padding-bottom: 2px; }}
+QLabel#hint {{ color: {C["muted"]}; font-size: 9pt; }}
+QLabel#section {{ color: {C["muted"]}; font-size: 8pt; font-weight: 600; }}
+QLabel#card {{ background: {C["card"]}; border: 1px solid {C["border"]}; border-radius: 12px; padding: 14px; }}
+QLabel#preview {{ background: {C["card"]}; border: 1px solid {C["border"]}; border-radius: 14px; color: #4f5570; }}
+QWidget#spend {{ background: {C["card"]}; border: 1px solid {C["border"]}; border-radius: 12px; }}
+QPushButton#nav {{ background: transparent; border: none; border-radius: 8px; padding: 9px 12px;
+    text-align: left; color: {C["muted"]}; font-size: 10.5pt; }}
+QPushButton#nav:hover {{ background: {C["raised"]}; color: {C["text"]}; }}
+QPushButton#nav:checked {{ background: {C["accent_dim"]}; color: white; font-weight: 600; }}
+QTextEdit, QLineEdit, QSpinBox, QComboBox {{ background: {C["card"]}; border: 1px solid {C["border2"]};
+    border-radius: 8px; padding: 7px 10px; color: {C["text"]};
+    selection-background-color: {C["accent"]}; }}
+QTextEdit:focus, QLineEdit:focus, QComboBox:focus {{ border: 1px solid {C["accent"]}; }}
+QComboBox::drop-down {{ border: none; width: 26px; }}
+QComboBox QAbstractItemView {{ background: {C["raised"]}; border: 1px solid {C["border2"]};
+    selection-background-color: {C["accent_dim"]}; outline: none; padding: 4px; }}
+QPushButton {{ background: {C["raised"]}; border: 1px solid {C["border2"]}; border-radius: 8px;
+    padding: 7px 14px; color: {C["text"]}; }}
+QPushButton:hover {{ background: #283044; border-color: #3d4560; }}
+QPushButton:pressed {{ background: #1b2030; }}
+QPushButton:disabled {{ color: #5b6178; }}
+QPushButton:checked {{ background: {C["accent_dim"]}; border-color: {C["accent"]}; color: white; }}
+QPushButton#primary {{ background: {C["accent"]}; color: white; font-size: 11pt; font-weight: 600;
+    padding: 11px; border: none; border-radius: 10px; }}
+QPushButton#primary:hover {{ background: {C["accent2"]}; }}
+QPushButton#primary:disabled {{ background: #3a3360; color: #c9c2f0; }}
+QPushButton#mic {{ border-radius: 12px; }}
+QPushButton#micRec {{ background: {C["danger"]}; border: none; border-radius: 12px; }}
+QPushButton#ok {{ background: {C["ok"]}; border: none; color: white; }}
+QListWidget {{ background: {C["card"]}; border: 1px solid {C["border"]}; border-radius: 12px;
+    padding: 6px; outline: none; }}
+QListWidget::item {{ border-radius: 8px; padding: 4px; }}
+QListWidget::item:hover {{ background: {C["raised"]}; }}
+QListWidget::item:selected {{ background: {C["accent_dim"]}; color: white; }}
+QCheckBox {{ spacing: 9px; background: transparent; }}
+QCheckBox::indicator {{ width: 18px; height: 18px; border: 1.5px solid #4a5170; border-radius: 5px;
+    background: {C["card"]}; }}
+QCheckBox::indicator:hover {{ border-color: {C["accent"]}; }}
+QListWidget::indicator {{ width: 18px; height: 18px; border: 1.5px solid #4a5170; border-radius: 5px;
+    background: {C["bg"]}; }}
+QListWidget::indicator:checked {{ background: {C["accent"]}; border-color: {C["accent"]}; image: url(%CHECK%); }}
+QCheckBox::indicator:checked {{ background: {C["accent"]}; border-color: {C["accent"]};
+    image: url(%CHECK%); }}
+QSpinBox::up-button, QSpinBox::down-button {{ width: 0; border: none; }}
+QLabel#formlabel {{ color: #b9bdcc; }}
+QSlider {{ background: transparent; }}
+QSlider::groove:horizontal {{ height: 4px; background: {C["border2"]}; border-radius: 2px; }}
+QSlider::sub-page:horizontal {{ background: {C["accent"]}; border-radius: 2px; }}
+QSlider::handle:horizontal {{ background: white; width: 14px; height: 14px; margin: -6px 0; border-radius: 7px; }}
+QProgressBar {{ background: {C["raised"]}; border: none; border-radius: 3px; }}
+QProgressBar::chunk {{ background: {C["accent"]}; border-radius: 3px; }}
+QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
+QScrollBar::handle:vertical {{ background: {C["border2"]}; border-radius: 4px; min-height: 30px; }}
+QScrollBar::handle:vertical:hover {{ background: #465070; }}
+QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page {{
+    height: 0; width: 0; background: transparent; }}
+QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 2px; }}
+QScrollBar::handle:horizontal {{ background: {C["border2"]}; border-radius: 4px; min-width: 30px; }}
+QMenu {{ background: {C["raised"]}; border: 1px solid {C["border2"]}; border-radius: 8px; padding: 6px; }}
+QMenu::item {{ padding: 7px 22px 7px 10px; border-radius: 6px; }}
+QMenu::item:selected {{ background: {C["accent_dim"]}; }}
+QMenu::separator {{ height: 1px; background: {C["border2"]}; margin: 5px 8px; }}
+QToolTip {{ background: {C["raised"]}; color: {C["text"]}; border: 1px solid {C["border2"]};
+    border-radius: 6px; padding: 5px 8px; font-size: 9pt; }}
+QMessageBox {{ background: {C["bg"]}; }}
 """
+
+# эмодзи на кнопках -> аккуратные векторные иконки
+EMOJI_ICONS = [
+    ("✨", "creation"), ("🖥", "monitor"), ("❤", "heart-outline"), ("💔", "heart-broken"),
+    ("📂", "folder-open-outline"), ("➕", "plus"), ("📎", "paperclip"), ("🌟", "star-four-points-outline"),
+    ("💾", "content-save-outline"), ("⏭", "skip-next"), ("🔍", "magnify"), ("📚", "book-open-variant"),
+    ("🔌", "lan-connect"), ("🎙", "microphone-outline"), ("🎨", "palette-outline"), ("↔", "arrow-left-right"),
+    ("🎯", "target"), ("🔄", "refresh"), ("✅", "check"), ("🖼", "image-outline"), ("⚖", "scale-balance"),
+    ("🗑", "delete-outline"), ("✏", "pencil-outline"), ("🔲", "image-frame"), ("▶", "play"),
+    ("◀", "chevron-left"), ("⏸", "pause"), ("⬇", "download"),
+]
+
+
+def qicon(name, color=None, **kw):
+    try:
+        import qtawesome as qta
+        return qta.icon("mdi6." + name, color=color or C["text"], **kw)
+    except Exception:
+        return QIcon()
+
+
+def strip_emoji(text):
+    t = text.lstrip()
+    for emo, name in EMOJI_ICONS:
+        if t.startswith(emo):
+            return t[len(emo):].lstrip("️ ").strip(), name
+    return text, None
+
+
+def iconize(widget):
+    """Меняет эмодзи в начале подписи кнопок на векторные иконки."""
+    for btn in widget.findChildren(QPushButton):
+        if btn.objectName() == "nav":
+            continue
+        text, name = strip_emoji(btn.text())
+        if name:
+            color = "white" if btn.objectName() == "primary" else C["text"]
+            btn.setText(text)
+            btn.setIcon(qicon(name, color))
+        if btn.text().startswith("Вперёд"):
+            btn.setText("Вперёд")
+            btn.setLayoutDirection(Qt.RightToLeft)
+            btn.setIcon(qicon("chevron-right"))
+
+
+def iconize_menu(menu):
+    for a in menu.actions():
+        text, name = strip_emoji(a.text())
+        if name:
+            a.setText(text)
+            a.setIcon(qicon(name))
+
+
+def dark_title_bar(widget):
+    """Тёмная рамка окна в Windows 10/11."""
+    if not IS_WINDOWS:
+        return
+    try:
+        value = ctypes.c_int(1)
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(int(widget.winId()), attr,
+                                                          ctypes.byref(value), ctypes.sizeof(value)) == 0:
+                break
+    except Exception:
+        pass
+
+
+def ui_stylesheet():
+    """Стиль с картинкой галочки (рисуется из векторной иконки один раз)."""
+    path = DATA_DIR / "ui" / "check.png"
+    try:
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            qicon("check-bold", "white").pixmap(32, 32).save(str(path))
+    except Exception:
+        pass
+    return STYLE_SHEET.replace("%CHECK%", path.as_posix())
+
+
+def polish_forms(widget):
+    """Единый вид форм: подписи по центру строки, ровные отступы."""
+    from PySide6.QtWidgets import QFormLayout as _F
+    for form in widget.findChildren(_F):
+        form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        form.setHorizontalSpacing(22)
+        form.setFormAlignment(Qt.AlignLeft | Qt.AlignTop)
+
+
+def section(text):
+    lab = QLabel(text.upper())
+    lab.setObjectName("section")
+    lab.setContentsMargins(0, 14, 0, 2)
+    return lab
+
+
+def scrolled(widget):
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setFrameShape(QScrollArea.NoFrame)
+    area.setWidget(widget)
+    return area
+
 
 
 # ---------------------------------------------------------------- журнал
@@ -1226,6 +1389,7 @@ class WelcomeDialog(QDialog):
         self.cfg = cfg
         self.key = ""
         self.setWindowTitle("Добро пожаловать в DreamDesk")
+        dark_title_bar(self)
         self.resize(640, 520)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(28, 24, 28, 24)
@@ -1305,6 +1469,7 @@ class ModelSearchDialog(QDialog):
         self.page = 0
         self.total = 0
         self.setWindowTitle("Каталог моделей Runware")
+        dark_title_bar(self)
         self.resize(860, 640)
         lay = QVBoxLayout(self)
         row = QHBoxLayout()
@@ -1465,17 +1630,33 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
 
         tabs = QTabWidget()
-        tabs.addTab(self.build_create_tab(), "✨ Создать")
-        tabs.addTab(self.build_gallery_tab(), "🖼 Галерея")
-        tabs.addTab(self.build_carousel_tab(), "🔄 Карусель")
-        tabs.addTab(self.build_frame_tab(), "🔲 Рамка")
-        tabs.addTab(self.build_compare_tab(), "⚖ Сравнить")
-        self.settings_page = self.build_settings_tab()
-        tabs.addTab(self.settings_page, "⚙ Настройки")
-        tabs.currentChanged.connect(lambda i: tabs.widget(i) is not self.settings_page
-                                    and i == 3 and self.update_frame_preview())
+        tabs.tabBar().hide()
+        tabs.setDocumentMode(True)
+        tabs.addTab(self.build_create_tab(), "Создать")
+        tabs.addTab(self.build_gallery_tab(), "Галерея")
+        tabs.addTab(self.build_carousel_tab(), "Карусель")
+        tabs.addTab(scrolled(self.build_frame_tab()), "Рамка")
+        tabs.addTab(self.build_compare_tab(), "Сравнить")
+        self.settings_page = scrolled(self.build_settings_tab())
+        tabs.addTab(self.settings_page, "Настройки")
         self.tabs = tabs
-        self.setCentralWidget(tabs)
+        for i in range(tabs.count()):
+            page = tabs.widget(i)
+            inner = page.widget() if isinstance(page, QScrollArea) else page
+            inner.setObjectName("page")
+
+        root = QWidget()
+        h = QHBoxLayout(root)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(0)
+        h.addWidget(self.build_sidebar())
+        h.addWidget(tabs, 1)
+        self.setCentralWidget(root)
+        tabs.currentChanged.connect(self.on_page_changed)
+        self.on_page_changed(0)
+        iconize(self)
+        polish_forms(self)
+        self.setMinimumSize(1080, 720)
 
         self.build_tray()
         self.refresh_gallery()
@@ -1487,6 +1668,7 @@ class MainWindow(QMainWindow):
         self.timer.start(60 * 1000)
         QTimer.singleShot(5000, self.carousel_tick)  # догоняем пропущенную смену
 
+        dark_title_bar(self)
         if not start_hidden:
             self.show()
         if not self.cfg["runware_key"] and not self.cfg.get("welcome_done") and not start_hidden:
@@ -1507,6 +1689,87 @@ class MainWindow(QMainWindow):
             self.tabs.setCurrentWidget(self.settings_page)
         self.store.save_config()
 
+    # ------------------------------------------------ боковая панель
+    NAV = [("Создать", "creation"), ("Галерея", "image-multiple-outline"), ("Карусель", "sync"),
+           ("Рамка", "image-frame"), ("Сравнить", "scale-balance"), ("Настройки", "cog-outline")]
+
+    def build_sidebar(self):
+        side = QWidget()
+        side.setObjectName("sidebar")
+        side.setAttribute(Qt.WA_StyledBackground, True)
+        side.setFixedWidth(224)
+        lay = QVBoxLayout(side)
+        lay.setContentsMargins(14, 18, 14, 16)
+        lay.setSpacing(4)
+        top = QHBoxLayout()
+        top.setSpacing(10)
+        logo_icon = QLabel()
+        logo_icon.setPixmap(make_app_icon().pixmap(30, 30))
+        top.addWidget(logo_icon)
+        logo = QLabel(APP_NAME)
+        logo.setObjectName("logo")
+        top.addWidget(logo)
+        top.addStretch()
+        lay.addLayout(top)
+        lay.addSpacing(18)
+        self.nav_buttons = []
+        for i, (label, icon) in enumerate(self.NAV):
+            b = QPushButton("  " + label)
+            b.setObjectName("nav")
+            b.setCheckable(True)
+            b.setIcon(qicon(icon, C["muted"]))
+            b.setIconSize(QSize(20, 20))
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _=False, n=i: self.tabs.setCurrentIndex(n))
+            lay.addWidget(b)
+            self.nav_buttons.append(b)
+        lay.addStretch()
+        spend = QWidget()
+        spend.setObjectName("spend")
+        spend.setAttribute(Qt.WA_StyledBackground, True)
+        sl = QVBoxLayout(spend)
+        sl.setContentsMargins(12, 10, 12, 12)
+        sl.setSpacing(6)
+        cap = QLabel("ТРАТЫ ЗА МЕСЯЦ")
+        cap.setObjectName("section")
+        sl.addWidget(cap)
+        self.side_spend = QLabel("")
+        sl.addWidget(self.side_spend)
+        self.side_bar = QProgressBar()
+        self.side_bar.setTextVisible(False)
+        self.side_bar.setFixedHeight(6)
+        sl.addWidget(self.side_bar)
+        lay.addWidget(spend)
+        ver = QLabel(f"Версия {APP_VERSION}")
+        ver.setObjectName("hint")
+        ver.setAlignment(Qt.AlignCenter)
+        lay.addSpacing(6)
+        lay.addWidget(ver)
+        self.update_side_spend()
+        return side
+
+    def update_side_spend(self):
+        if not hasattr(self, "side_spend"):
+            return
+        spent = spent_this_month(self.cfg)
+        limit = float(self.cfg.get("month_limit", 0) or 0)
+        muted = C["muted"]
+        if limit > 0:
+            self.side_spend.setText(f"<b>{fmt_money(spent)}</b>&nbsp;&nbsp;<span style='color:{muted}'>из {fmt_money(limit)}</span>")
+            self.side_bar.setRange(0, 1000)
+            self.side_bar.setValue(int(min(1.0, spent / limit) * 1000))
+            self.side_bar.show()
+        else:
+            self.side_spend.setText(f"<b>{fmt_money(spent)}</b>&nbsp;&nbsp;<span style='color:{muted}'>без лимита</span>")
+            self.side_bar.hide()
+
+    def on_page_changed(self, index):
+        for i, b in enumerate(getattr(self, "nav_buttons", [])):
+            b.setChecked(i == index)
+            b.setIcon(qicon(self.NAV[i][1], "white" if i == index else C["muted"]))
+        if index == 3:
+            self.update_frame_preview()
+
     # ------------------------------------------------ вкладка «Создать»
     def build_create_tab(self):
         w = QWidget()
@@ -1522,9 +1785,11 @@ class MainWindow(QMainWindow):
         self.prompt_edit.setFixedHeight(80)
         prompt_row = QHBoxLayout()
         prompt_row.addWidget(self.prompt_edit, 1)
-        self.mic_btn = QPushButton("🎤")
+        self.mic_btn = QPushButton()
         self.mic_btn.setFixedSize(80, 80)
-        self.mic_btn.setStyleSheet("QPushButton { font-size: 30px; }")
+        self.mic_btn.setObjectName("mic")
+        self.mic_btn.setIconSize(QSize(30, 30))
+        self.mic_btn.setIcon(qicon("microphone", C["text"]))
         self.mic_btn.setToolTip("Надиктовать запрос голосом: нажмите, говорите, нажмите ещё раз")
         self.mic_btn.clicked.connect(self.toggle_recording)
         prompt_row.addWidget(self.mic_btn)
@@ -1562,6 +1827,7 @@ class MainWindow(QMainWindow):
         self.model_combo.activated.connect(self.on_model_chosen)
         model_row.addWidget(self.model_combo, 1)
         self.spent_label = QLabel("")
+        self.spent_label.hide()
         self.spent_label.setObjectName("hint")
         model_row.addWidget(self.spent_label)
         lay.addLayout(model_row)
@@ -1607,7 +1873,7 @@ class MainWindow(QMainWindow):
         self.preview = QLabel("Здесь появится картинка")
         self.preview.setAlignment(Qt.AlignCenter)
         self.preview.setMinimumHeight(300)
-        self.preview.setStyleSheet("background:#1a1725; border-radius:12px; color:#5f5a78;")
+        self.preview.setObjectName("preview")
         lay.addWidget(self.preview, 1)
 
         actions = QHBoxLayout()
@@ -1660,6 +1926,7 @@ class MainWindow(QMainWindow):
         self.spent_label.setText(f"За месяц: {fmt_money(spent_this_month(self.cfg))}"
                                  + (f" из {fmt_money(limit)}" if limit > 0 else ""))
         self.spent_label.setToolTip(f"Всего потрачено: ${float(self.cfg.get('spent_total', 0)):.2f}")
+        self.update_side_spend()
         self.update_price_hint()
         self.fill_compare_models()
 
@@ -1692,10 +1959,9 @@ class MainWindow(QMainWindow):
             return
         self.recording = True
         self.record_seconds = 0
-        self.mic_btn.setText("⏹")
+        self.set_mic("rec")
         self.mic_btn.setToolTip("Закончить запись")
-        self.mic_btn.setStyleSheet("QPushButton { font-size: 30px; background:#c62f4a; border-color:#ff5c7a; }")
-        self.status_label.setText("🔴 Говорите… Нажмите ⏹, когда закончите.")
+        self.status_label.setText("🔴 Говорите… Нажмите кнопку ещё раз, когда закончите.")
         self.record_ticks = 0
         self.record_timer.start(200)
 
@@ -1704,7 +1970,7 @@ class MainWindow(QMainWindow):
         self.record_seconds = self.record_ticks // 5
         bars = min(10, int(self.recorder.level * 25 + 0.5))
         meter = "▮" * bars + "▯" * (10 - bars)
-        text = f"🔴 Запись {self.record_seconds} сек   {meter}   — говорите, потом нажмите ⏹"
+        text = f"🔴 Запись {self.record_seconds} сек   {meter}   — говорите, потом нажмите кнопку ещё раз"
         if self.record_seconds >= 3 and self.recorder.peak < 0.01:
             text = ("⚠ Микрофон не слышит звук! Проверьте, тот ли микрофон выбран "
                     "в Настройках, и не выключен ли он в Windows.")
@@ -1729,9 +1995,8 @@ class MainWindow(QMainWindow):
             self.status_label.setText("⚠ В записи тишина — микрофон не слышит. Выберите другой "
                                       "микрофон в Настройках и нажмите «🎙 Проверить».")
             return
-        self.mic_btn.setText("✖")
+        self.set_mic("busy")
         self.mic_btn.setToolTip("Отменить распознавание")
-        self.mic_btn.setStyleSheet("QPushButton { font-size: 30px; }")
         if len(wav) < 16000:  # меньше полсекунды
             self.reset_mic()
             self.status_label.setText("Ничего не записалось — попробуйте ещё раз.")
@@ -1754,9 +2019,9 @@ class MainWindow(QMainWindow):
         if self.stt_downloading and not whisper_downloaded(size):
             self.status_label.setText(
                 f"⬇ Скачиваю модель распознавания: {models_dir_mb():.0f} из ~{WHISPER_MB.get(size, 485)} МБ "
-                "(только в первый раз). Нажмите ✖, чтобы отменить.")
+                "(только в первый раз). Нажмите кнопку, чтобы отменить.")
         else:
-            self.status_label.setText(f"Распознаю речь… {self.stt_seconds} сек. Нажмите ✖, чтобы отменить.")
+            self.status_label.setText(f"Распознаю речь… {self.stt_seconds} сек. Нажмите кнопку, чтобы отменить.")
 
     def cancel_stt(self):
         self.stt_busy = False
@@ -1793,11 +2058,20 @@ class MainWindow(QMainWindow):
         self.prompt_edit.setPlainText(f"{current} {text}".strip())
         self.status_label.setText("✅ Текст добавлен. Можно поправить руками или надиктовать ещё.")
 
+    def set_mic(self, state):
+        icons = {"idle": ("microphone", C["text"], "mic"), "rec": ("stop", "white", "micRec"),
+                 "busy": ("close", C["text"], "mic")}
+        name, color, obj = icons[state]
+        self.mic_btn.setText("")
+        self.mic_btn.setIcon(qicon(name, color))
+        self.mic_btn.setObjectName(obj)
+        self.mic_btn.style().unpolish(self.mic_btn)
+        self.mic_btn.style().polish(self.mic_btn)
+
     def reset_mic(self):
         self.mic_btn.setToolTip("Надиктовать запрос голосом: нажмите, говорите, нажмите ещё раз")
-        self.mic_btn.setText("🎤")
         self.mic_btn.setEnabled(True)
-        self.mic_btn.setStyleSheet("QPushButton { font-size: 30px; }")
+        self.set_mic("idle")
 
     # ---- фото для нейросети
     def pick_refs(self):
@@ -2001,14 +2275,21 @@ class MainWindow(QMainWindow):
 
     def stop_busy(self):
         self.busy_timer.stop()
+        self.create_btn.setIcon(qicon("creation", "white"))
         self.create_btn.setEnabled(True)
         self.update_price_hint()
 
     def busy_tick(self):
-        frames = "⏳", "⌛"
         self.busy_step += 1
+        if self.busy_step == 1:
+            try:
+                import qtawesome as qta
+                self.create_btn.setIcon(qta.icon("mdi6.loading", color="white",
+                                                 animation=qta.Spin(self.create_btn)))
+            except Exception:
+                pass
         dots = "." * (self.busy_step % 4)
-        self.create_btn.setText(f"{frames[self.busy_step % 2]} Рисую{dots}")
+        self.create_btn.setText(f"Рисую{dots}")
 
     def on_generated(self, item):
         self.stop_busy()
@@ -2047,7 +2328,9 @@ class MainWindow(QMainWindow):
                                              Qt.SmoothTransformation))
         self.set_btn.setEnabled(True)
         self.fav_btn.setEnabled(True)
-        self.fav_btn.setText("💔 Убрать из избранного" if item.get("favorite") else "❤ В избранное")
+        fav = item.get("favorite")
+        self.fav_btn.setText("Убрать из избранного" if fav else "В избранное")
+        self.fav_btn.setIcon(qicon("heart" if fav else "heart-outline", "#ff6b8b" if fav else C["text"]))
 
     def toggle_current_favorite(self):
         if self.current:
@@ -2059,10 +2342,13 @@ class MainWindow(QMainWindow):
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(20, 20, 20, 20)
-        top = QHBoxLayout()
+        title = QLabel("Галерея")
+        title.setObjectName("title")
+        lay.addWidget(title)
         self.gallery_info = QLabel("")
-        top.addWidget(self.gallery_info)
-        top.addStretch()
+        self.gallery_info.setObjectName("hint")
+        lay.addWidget(self.gallery_info)
+        top = QHBoxLayout()
         self.fav_only_cb = QCheckBox("Только избранные")
         self.fav_only_cb.toggled.connect(self.refresh_gallery)
         top.addWidget(self.fav_only_cb)
@@ -2076,6 +2362,7 @@ class MainWindow(QMainWindow):
         open_btn = QPushButton("📂 Открыть папку")
         open_btn.clicked.connect(lambda: IS_WINDOWS and os.startfile(str(GALLERY_DIR)))
         top.addWidget(open_btn)
+        top.addStretch()
         lay.addLayout(top)
 
         hint = QLabel("Двойной щелчок — поставить на рабочий стол. Правая кнопка — меню. "
@@ -2145,6 +2432,7 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         a_export = menu.addAction("💾 Сохранить копию в папку…")
         a_del = menu.addAction("🗑 Удалить")
+        iconize_menu(menu)
         chosen = menu.exec(self.gallery_list.mapToGlobal(pos))
         if chosen == a_set:
             self.apply_wallpaper(item)
@@ -2291,7 +2579,7 @@ class MainWindow(QMainWindow):
         lay.addLayout(form)
 
         self.car_status = QLabel("")
-        self.car_status.setStyleSheet("background:#1f1c2c; border-radius:10px; padding:14px;")
+        self.car_status.setObjectName("card")
         self.car_status.setWordWrap(True)
         lay.addWidget(self.car_status)
 
@@ -2408,6 +2696,7 @@ class MainWindow(QMainWindow):
 
         form = QFormLayout()
         form.setVerticalSpacing(12)
+        form.addRow(section("Облако — Runware"))
         self.runware_edit = QLineEdit(self.cfg["runware_key"])
         self.runware_edit.setEchoMode(QLineEdit.Password)
         self.runware_edit.setPlaceholderText("Обязательно — ключ с сайта runware.ai")
@@ -2437,7 +2726,8 @@ class MainWindow(QMainWindow):
         comfy_btn = QPushButton("🔌 Подключить ComfyUI")
         comfy_btn.clicked.connect(self.connect_comfy)
         comfy_row.addWidget(comfy_btn)
-        form.addRow("Локально:", comfy_row)
+        form.addRow(section("На своём компьютере — ComfyUI"))
+        form.addRow("Адрес ComfyUI:", comfy_row)
         wf_row = QHBoxLayout()
         self.comfy_wf_edit = QLineEdit(self.cfg.get("comfy_workflow", ""))
         self.comfy_wf_edit.setPlaceholderText("Необязательно: свой workflow ComfyUI (API JSON с %PROMPT% %WIDTH% %HEIGHT% %SEED%)")
@@ -2457,19 +2747,21 @@ class MainWindow(QMainWindow):
         self.claude_edit = QLineEdit(self.cfg["claude_key"])
         self.claude_edit.setEchoMode(QLineEdit.Password)
         self.claude_edit.setPlaceholderText("Необязательно — для перевода и улучшения запросов")
+        form.addRow(section("Перевод и улучшение запросов"))
         form.addRow("Ключ Claude:", self.claude_edit)
 
         self.stt_combo = QComboBox()
-        self.stt_combo.addItem("🖥 На компьютере — бесплатно, работает без интернета", "local")
-        self.stt_combo.addItem("☁ ElevenLabs — нужен ключ и интернет", "elevenlabs")
+        self.stt_combo.addItem(qicon("monitor"), "На компьютере — бесплатно, работает без интернета", "local")
+        self.stt_combo.addItem(qicon("cloud-outline"), "ElevenLabs — нужен ключ и интернет", "elevenlabs")
         self.stt_combo.setCurrentIndex(self.stt_combo.findData(self.cfg.get("stt_mode", "local")))
-        form.addRow("Голосовой ввод 🎤:", self.stt_combo)
+        form.addRow(section("Голосовой ввод"))
+        form.addRow("Распознавание:", self.stt_combo)
         self.whisper_combo = QComboBox()
         for size, label in WHISPER_SIZES.items():
             self.whisper_combo.addItem(label, size)
         self.whisper_combo.setCurrentIndex(self.whisper_combo.findData(self.cfg.get("whisper_size", "small")))
         form.addRow("Модель на компьютере:", self.whisper_combo)
-        stt_hint = QLabel("Модель на компьютере скачивается один раз при первом использовании 🎤, "
+        stt_hint = QLabel("Модель на компьютере скачивается один раз при первом использовании, "
                           "дальше распознавание работает даже без интернета.")
         stt_hint.setObjectName("hint")
         stt_hint.setWordWrap(True)
@@ -2500,6 +2792,7 @@ class MainWindow(QMainWindow):
         self.eleven_edit.setPlaceholderText("Нужен, только если выбран голосовой ввод через ElevenLabs")
         form.addRow("Ключ ElevenLabs:", self.eleven_edit)
 
+        form.addRow(section("Деньги"))
         self.confirm_spin = QComboBox()
         for label, v in (("дороже $0.03", 0.03), ("дороже $0.05 (рекомендую)", 0.05),
                          ("дороже $0.10", 0.10), ("дороже $0.25", 0.25), ("никогда не спрашивать", 0.0)):
@@ -2521,6 +2814,7 @@ class MainWindow(QMainWindow):
         limit_row.addWidget(self.limit_info, 1)
         form.addRow("Лимит трат:", limit_row)
 
+        form.addRow(section("Система"))
         self.debug_cb = QCheckBox("Вести журнал для поиска ошибок (вместе с последней записью голоса)")
         self.debug_cb.setChecked(self.cfg.get("debug_log", False))
         form.addRow(self.debug_cb)
@@ -2540,7 +2834,7 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.settings_status)
 
         self.keys_status = QLabel("")
-        self.keys_status.setStyleSheet("background:#1f1c2c; border-radius:10px; padding:12px;")
+        self.keys_status.setObjectName("card")
         lay.addWidget(self.keys_status)
         self.update_keys_status()
 
@@ -2553,7 +2847,7 @@ class MainWindow(QMainWindow):
 
     def save_settings(self):
         self.save_btn.setEnabled(False)
-        self.save_btn.setText("⏳ Сохраняю…")
+        self.save_btn.setText("Сохраняю…")
         QApplication.processEvents()
         self.cfg["runware_key"] = self.runware_edit.text().strip()
         self.cfg["claude_key"] = self.claude_edit.text().strip()
@@ -2681,15 +2975,21 @@ class MainWindow(QMainWindow):
 
     def finish_save(self, problem):
         if problem:
-            self.save_btn.setText("⚠ Ошибка")
+            self.save_btn.setText("Ошибка")
             self.settings_status.setText(problem)
         else:
-            self.save_btn.setText("✅ Сохранено!")
-            self.save_btn.setStyleSheet("background:#1f7a4d; border-color:#2fa86b; color:white;")
+            self.save_btn.setText("Сохранено")
+            self.save_btn.setIcon(qicon("check", "white"))
+            self.save_btn.setObjectName("ok")
+            self.save_btn.style().unpolish(self.save_btn)
+            self.save_btn.style().polish(self.save_btn)
             self.settings_status.setText("")
         def reset():
-            self.save_btn.setText("💾 Сохранить настройки")
-            self.save_btn.setStyleSheet("")
+            self.save_btn.setText("Сохранить настройки")
+            self.save_btn.setIcon(qicon("content-save-outline"))
+            self.save_btn.setObjectName("")
+            self.save_btn.style().unpolish(self.save_btn)
+            self.save_btn.style().polish(self.save_btn)
             self.save_btn.setEnabled(True)
         QTimer.singleShot(2500, reset)
 
@@ -2835,7 +3135,7 @@ class MainWindow(QMainWindow):
         self.fr_preview = QLabel("Здесь будет предпросмотр текущих обоев с рамкой")
         self.fr_preview.setAlignment(Qt.AlignCenter)
         self.fr_preview.setMinimumHeight(260)
-        self.fr_preview.setStyleSheet("background:#1a1725; border-radius:12px; color:#5f5a78;")
+        self.fr_preview.setObjectName("preview")
         lay.addWidget(self.fr_preview, 1)
 
         apply_btn = QPushButton("✅ Применить к рабочему столу")
@@ -3106,6 +3406,9 @@ class MainWindow(QMainWindow):
             menu.addAction(a)
         menu.addSeparator()
         menu.addAction(a_quit)
+        iconize_menu(menu)
+        a_open.setIcon(qicon("application-outline"))
+        a_quit.setIcon(qicon("exit-to-app"))
         self.tray_menu = menu
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(
@@ -3144,7 +3447,17 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setQuitOnLastWindowClosed(False)
-    app.setStyleSheet(STYLE_SHEET)
+    app.setStyle("Fusion")
+    from PySide6.QtGui import QPalette
+    pal = QPalette()
+    for role, color in ((QPalette.Window, C["bg"]), (QPalette.Base, C["card"]), (QPalette.AlternateBase, C["raised"]),
+                        (QPalette.Text, C["text"]), (QPalette.WindowText, C["text"]), (QPalette.Button, C["raised"]),
+                        (QPalette.ButtonText, C["text"]), (QPalette.Highlight, C["accent"]),
+                        (QPalette.HighlightedText, "#ffffff"), (QPalette.ToolTipBase, C["raised"]),
+                        (QPalette.ToolTipText, C["text"]), (QPalette.PlaceholderText, "#5d6380")):
+        pal.setColor(role, QColor(color))
+    app.setPalette(pal)
+    app.setStyleSheet(ui_stylesheet())
 
     # только одна копия программы
     socket = QLocalSocket()
