@@ -14,6 +14,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import requests
+
+import i18n
+from i18n import t
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (QAction, QColor, QFont, QIcon, QLinearGradient,
@@ -120,6 +123,7 @@ DEFAULT_CONFIG = {
     "comfy_url": "http://127.0.0.1:8188",
     "comfy_workflow": "",
     "comfy_steps": 0,
+    "ui_lang": "",
 }
 
 IS_WINDOWS = sys.platform == "win32"
@@ -1102,6 +1106,7 @@ def iconize(widget):
 
 def iconize_menu(menu):
     for a in menu.actions():
+        a.setText(a.text())  # перевод
         text, name = strip_emoji(a.text())
         if name:
             a.setText(text)
@@ -1144,7 +1149,7 @@ def polish_forms(widget):
 
 
 def section(text):
-    lab = QLabel(text.upper())
+    lab = QLabel(t(text).upper())
     lab.setObjectName("section")
     lab.setContentsMargins(0, 14, 0, 2)
     return lab
@@ -1437,6 +1442,8 @@ class WelcomeDialog(QDialog):
         self.ok.clicked.connect(self.check)
         row.addWidget(self.ok)
         lay.addLayout(row)
+        i18n.translate_tree(self)
+        iconize(self)
 
     def check(self):
         key = self.edit.text().strip()
@@ -1512,6 +1519,8 @@ class ModelSearchDialog(QDialog):
         add.setObjectName("primary")
         add.clicked.connect(self.accept_choice)
         lay.addWidget(add)
+        i18n.translate_tree(self)
+        iconize(self)
         self.marked = {}  # air -> name, отмеченные на любых страницах
         QTimer.singleShot(100, lambda: self.load(0))
 
@@ -1656,6 +1665,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(root)
         tabs.currentChanged.connect(self.on_page_changed)
         self.on_page_changed(0)
+        i18n.translate_tree(self)
         iconize(self)
         polish_forms(self)
         self.setMinimumSize(1080, 720)
@@ -1814,6 +1824,7 @@ class MainWindow(QMainWindow):
         self.style_group.setExclusive(True)
         for i, name in enumerate(STYLES):
             b = QPushButton(name)
+            b.setProperty("key", name)
             b.setCheckable(True)
             if i == 0:
                 b.setChecked(True)
@@ -1900,15 +1911,17 @@ class MainWindow(QMainWindow):
         current = self.cfg.get("runware_model")
         if current and current not in known:
             models.append({"air": current, "name": current, "price": "", "mine": True})
+        for m in models:
+            m["name"] = t(m["name"])
         return models
 
     def price_text(self, m):
         if is_comfy(m["air"]):
-            return "бесплатно, без интернета"
+            return t("бесплатно, без интернета")
         cost = self.cfg.get("model_costs", {}).get(m["air"])
         if isinstance(cost, (int, float)):
-            return f"≈ ${cost:.4f} за картинку (по факту)"
-        return m.get("price") or "цена узнается после первой картинки"
+            return t(f"≈ ${cost:.4f} за картинку (по факту)")
+        return m.get("price") or t("цена узнается после первой картинки")
 
     def fill_model_combo(self):
         if not hasattr(self, "model_combo"):
@@ -2119,9 +2132,9 @@ class MainWindow(QMainWindow):
         self.fill_model_combo()
 
     def vision_board_template(self):
-        self.prompt_edit.setPlainText(VISION_BOARD_TEMPLATE)
+        self.prompt_edit.setPlainText(t(VISION_BOARD_TEMPLATE))
         for b in self.style_group.buttons():
-            b.setChecked(b.text() == "Без стиля")
+            b.setChecked(b.property("key") == "Без стиля")
         if not self.refs:
             self.status_label.setText("Теперь добавьте своё фото кнопкой «📎 Добавить фото» "
                                       "и впишите мечты вместо текста в квадратных скобках.")
@@ -2138,13 +2151,13 @@ class MainWindow(QMainWindow):
         self.prompt_edit.setPlaceholderText(
             "Что изменить? Например: добавь маршрут кругосветки и катамаран в Атлантике")
         for b in self.style_group.buttons():
-            b.setChecked(b.text() == "Без стиля")
+            b.setChecked(b.property("key") == "Без стиля")
         self.tabs.setCurrentIndex(0)
         self.prompt_edit.setFocus()
 
     def selected_style(self):
         b = self.style_group.checkedButton()
-        return b.text() if b else "Без стиля"
+        return b.property("key") if b else "Без стиля"
 
     def on_create(self):
         text = self.prompt_edit.toPlainText().strip()
@@ -2207,6 +2220,8 @@ class MainWindow(QMainWindow):
         go.clicked.connect(dlg.accept)
         lay.addWidget(go)
         dlg.resize(560, 200)
+        i18n.translate_tree(dlg)
+        iconize(dlg)
         if not dlg.exec():
             return
         if not self.cfg.get("runware_key"):
@@ -2443,7 +2458,7 @@ class MainWindow(QMainWindow):
         elif a_again is not None and chosen == a_again:
             self.prompt_edit.setPlainText(item["prompt"])
             for b in self.style_group.buttons():
-                b.setChecked(b.text() == item.get("style"))
+                b.setChecked(b.property("key") == item.get("style"))
             self.tabs.setCurrentIndex(0)
         elif chosen == a_frame:
             self.frame_for(item)
@@ -2545,9 +2560,11 @@ class MainWindow(QMainWindow):
         self.car_value.setValue(int(self.cfg["interval_value"]))
         self.car_value.valueChanged.connect(lambda v: self.set_cfg("interval_value", v, True))
         self.car_unit = QComboBox()
-        self.car_unit.addItems(list(UNITS))
-        self.car_unit.setCurrentText(self.cfg["interval_unit"])
-        self.car_unit.currentTextChanged.connect(lambda v: self.set_cfg("interval_unit", v, True))
+        for u in UNITS:
+            self.car_unit.addItem(u, u)
+        self.car_unit.setCurrentIndex(max(0, self.car_unit.findData(self.cfg["interval_unit"])))
+        self.car_unit.currentIndexChanged.connect(
+            lambda i: self.set_cfg("interval_unit", self.car_unit.itemData(i), True))
         every.addWidget(self.car_value)
         every.addWidget(self.car_unit)
         every.addStretch()
@@ -2574,9 +2591,11 @@ class MainWindow(QMainWindow):
         form.addRow("Тема для новых:", self.car_theme)
 
         self.car_style = QComboBox()
-        self.car_style.addItems(list(STYLES))
-        self.car_style.setCurrentText(self.cfg["theme_style"])
-        self.car_style.currentTextChanged.connect(lambda v: self.set_cfg("theme_style", v))
+        for st in STYLES:
+            self.car_style.addItem(st, st)
+        self.car_style.setCurrentIndex(max(0, self.car_style.findData(self.cfg["theme_style"])))
+        self.car_style.currentIndexChanged.connect(
+            lambda i: self.set_cfg("theme_style", self.car_style.itemData(i)))
         form.addRow("Стиль для новых:", self.car_style)
         lay.addLayout(form)
 
@@ -2634,7 +2653,7 @@ class MainWindow(QMainWindow):
             return
         nxt = self.next_change()
         self.car_status.setText(
-            f"Карусель включена ✅\nСледующая смена обоев: {nxt.strftime('%d.%m.%Y в %H:%M')}")
+            f"Карусель включена ✅\nСледующая смена обоев: {nxt.strftime(t('%d.%m.%Y в %H:%M'))}")
 
     def carousel_tick(self):
         if self.cfg["carousel_enabled"] and datetime.now() >= self.next_change():
@@ -2817,6 +2836,12 @@ class MainWindow(QMainWindow):
         form.addRow("Лимит трат:", limit_row)
 
         form.addRow(section("Система"))
+        self.lang_ui = QComboBox()
+        self.lang_ui.addItem("Как в Windows", "")
+        for code, label in i18n.LANGS.items():
+            self.lang_ui.addItem(label, code)
+        self.lang_ui.setCurrentIndex(max(0, self.lang_ui.findData(self.cfg.get("ui_lang", ""))))
+        form.addRow("Язык интерфейса:", self.lang_ui)
         self.debug_cb = QCheckBox("Вести журнал для поиска ошибок (вместе с последней записью голоса)")
         self.debug_cb.setChecked(self.cfg.get("debug_log", False))
         form.addRow(self.debug_cb)
@@ -2864,6 +2889,10 @@ class MainWindow(QMainWindow):
         self.cfg["confirm_above"] = self.confirm_spin.currentData()
         self.cfg["month_limit"] = self.limit_spin.currentData()
         self.cfg["debug_log"] = self.debug_cb.isChecked()
+        lang_changed = (self.lang_ui.currentData() or "") != (self.cfg.get("ui_lang") or "")
+        self.cfg["ui_lang"] = self.lang_ui.currentData() or ""
+        if lang_changed:
+            QTimer.singleShot(900, self.ask_restart)
         DEBUG["on"] = self.cfg["debug_log"]
         if not DEBUG["on"]:
             for f in (LAST_VOICE, LOG_DIR / "last_outpaint_raw.jpg"):
@@ -3251,7 +3280,7 @@ class MainWindow(QMainWindow):
         self.cmp_worker.progress.connect(self.cmp_status.setText)
         self.cmp_worker.one_done.connect(self.on_compare_result)
         self.cmp_worker.one_failed.connect(
-            lambda name, err: self.cmp_results.addItem(QListWidgetItem(f"❌ {name}\n{err[:80]}")))
+            lambda name, err: self.cmp_results.addItem(QListWidgetItem(f"❌ {name}\n{t(err[:80])}")))
         self.cmp_worker.all_done.connect(self.on_compare_done)
         self.cmp_worker.start()
 
@@ -3266,7 +3295,7 @@ class MainWindow(QMainWindow):
         self.store.add_image(item)
         price = f"${cost:.4f}" if isinstance(cost, (int, float)) else "цена неизвестна"
         li = QListWidgetItem(QIcon(str(GALLERY_DIR / item["thumb"])),
-                             f"{item.get('model_name', model)}\n{price} · {item.get('seconds', '?')} сек")
+                             t(f"{item.get('model_name', model)}\n{price} · {item.get('seconds', '?')} сек"))
         li.setData(Qt.UserRole, item)
         self.cmp_results.addItem(li)
 
@@ -3306,6 +3335,8 @@ class MainWindow(QMainWindow):
         dlg = QDialog(self)
         dlg.setWindowTitle("Какую картинку взять?")
         dlg.resize(820, 560)
+        i18n.translate_tree(dlg)
+        iconize(dlg)
         lay = QVBoxLayout(dlg)
         lst = QListWidget()
         lst.setViewMode(QListWidget.IconMode)
@@ -3440,9 +3471,26 @@ class MainWindow(QMainWindow):
                                   QSystemTrayIcon.Information, 5000)
             self.set_cfg("tray_hint_shown", True)
 
+    def ask_restart(self):
+        if QMessageBox.question(self, APP_NAME, t("Язык интерфейса изменится после перезапуска DreamDesk.")
+                                + "\n\n" + t("Перезапустить сейчас?")) == QMessageBox.Yes:
+            self.restart_app()
+
+    def restart_app(self):
+        from PySide6.QtCore import QProcess
+        self.store.save_config()
+        if SERVER.get("server"):
+            SERVER["server"].close()
+        args = sys.argv[1:] if getattr(sys, "frozen", False) else sys.argv
+        QProcess.startDetached(sys.executable, [a for a in args if a != "--tray"])
+        self.quit_app()
+
     def quit_app(self):
         self.tray.hide()
         QApplication.quit()
+
+
+SERVER = {}
 
 
 def main():
@@ -3478,6 +3526,7 @@ def main():
     QLocalServer.removeServer(APP_NAME + "_instance")
     server = QLocalServer()
     server.listen(APP_NAME + "_instance")
+    SERVER["server"] = server
 
     if IS_WINDOWS:
         try:
@@ -3487,6 +3536,14 @@ def main():
 
     store = Store()
     DEBUG["on"] = bool(store.config.get("debug_log"))
+    lang = store.config.get("ui_lang") or i18n.detect_windows_lang()
+    i18n.setup(lang)
+    i18n.install()
+    if lang in ("ru", "uk"):
+        from PySide6.QtCore import QLibraryInfo, QTranslator
+        qt_tr = QTranslator(app)
+        if qt_tr.load(f"qtbase_{lang}", QLibraryInfo.path(QLibraryInfo.TranslationsPath)):
+            app.installTranslator(qt_tr)
     window = MainWindow(store, start_hidden="--tray" in sys.argv)
     if "--tray" not in sys.argv:
         QTimer.singleShot(300, window.show_window)
