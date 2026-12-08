@@ -481,6 +481,8 @@ def comfy_workflow(prompt, ckpt, width, height, cfg):
     low = ckpt.lower()
     if "flux" in low:
         steps, cfg_scale, sampler, scheduler = (4 if "schnell" in low else 20), 1.0, "euler", "simple"
+    elif "lcm" in low:
+        steps, cfg_scale, sampler, scheduler = 6, 1.5, "lcm", "sgm_uniform"
     elif "turbo" in low or "lightning" in low:
         steps, cfg_scale, sampler, scheduler = 6, 2.0, "euler_ancestral", "normal"
     else:
